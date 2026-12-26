@@ -1,7 +1,7 @@
 """
 app.py
 ------
-Analyseur Électrique DC & Diagnostic Spectral Électromécanique - Application Streamlit (v2.4).
+Analyseur Électrique DC & Diagnostic Spectral Électromécanique - Application Streamlit (v2.5).
 
 Principales fonctionnalités :
 1. Estimateur spectral de Welch (fenêtre fixe en secondes, Hanning, recouvrement 50 %)
@@ -236,7 +236,10 @@ def extraire_amplitude(
     mask = (freq >= f_min) & (freq <= f_max)
 
     if np.any(mask):
-        return float(np.max(amp[mask]))
+        k = int(np.flatnonzero(mask)[np.argmax(amp[mask])])
+        # Puissance du lobe principal de Hann (k ± 2) : insensible à la position entre deux raies
+        p = np.sum(resultat.psd_v2_hz[max(1, k - 2): k + 3]) * resultat.resolution_hz
+        return float(np.sqrt(2.0 * p))
 
     idx = int(np.argmin(np.abs(freq - freq_cible)))
     return float(amp[idx])
@@ -323,10 +326,11 @@ def calculer_metriques_avancees(
     # Part d'énergie hors du pic dominant dans [0.05, f_max_commune] (bornée 0-100 %)
     mask_25 = (res.freq >= 0.05) & (res.freq <= min(f_max_commune, float(res.freq[-1])))
     if np.any(mask_25) and b_totale_25 > 1e-9:
-        pic_max_v = float(np.max(res.amplitude_v[mask_25]))
-        rms_pic_max_pct = (pic_max_v / np.sqrt(2.0)) / abs(dc_val) * 100.0
-        ratio_pic = min(1.0, (rms_pic_max_pct**2) / (b_totale_25**2))
-        part_hors_pic = float((1.0 - ratio_pic) * 100.0)
+        idx = np.flatnonzero(mask_25)
+        k = int(idx[np.argmax(res.amplitude_v[idx])])
+        lobe = idx[np.abs(idx - k) <= 2]
+        ratio_pic = float(np.sum(res.psd_v2_hz[lobe]) / max(np.sum(res.psd_v2_hz[idx]), 1e-30))
+        part_hors_pic = float(max(0.0, 1.0 - ratio_pic) * 100.0)
     else:
         part_hors_pic = 0.0
 
@@ -377,6 +381,8 @@ def trouver_systeme_reference(nom_essai: str, noms_connus: list[str]) -> str | N
     candidats = [
         n for n in noms_connus
         if n != nom_essai and nom_clean.startswith(n.strip().lower())
+        # le préfixe doit être suivi d'un séparateur : « M10 » n'est pas un essai de « M1 »
+        and not nom_clean[len(n.strip()):len(n.strip()) + 1].isalnum()
     ]
     if not candidats:
         return None
@@ -426,6 +432,35 @@ def calculer_spectre_correlation(
     spearman_arr = _pearson_par_colonne(rangs_amp, rangs_defect)
 
     return freq_grid, pearson_arr, spearman_arr
+
+
+def corriger_bh(p_values: np.ndarray) -> np.ndarray:
+    """Correction de Benjamini-Hochberg (q-values) pour les tests multiples."""
+    p = np.asarray(p_values, dtype=float)
+    ordre = np.argsort(p)
+    q = p[ordre] * len(p) / np.arange(1, len(p) + 1)
+    q = np.minimum.accumulate(q[::-1])[::-1]
+    resultat = np.empty_like(q)
+    resultat[ordre] = np.minimum(q, 1.0)
+    return resultat
+
+
+def seuil_permutation_spearman(
+    spectres: list[tuple[np.ndarray, np.ndarray]],
+    defectivite: np.ndarray,
+    freq_grid: np.ndarray,
+    n_perm: int = 1000,
+) -> float:
+    """Seuil à 95 % du max |ρ| sur toutes les fréquences, obtenu en permutant la défectivité."""
+    x = rankdata(np.array([np.interp(freq_grid, f, a) for f, a in spectres]), axis=0)
+    x -= x.mean(axis=0)
+    norme = np.linalg.norm(x, axis=0)
+    x = x[:, norme > 1e-12] / norme[norme > 1e-12]
+    y = rankdata(defectivite)
+    y = (y - y.mean()) / np.linalg.norm(y - y.mean())
+    rng = np.random.default_rng(0)
+    maxima = [np.max(np.abs(rng.permutation(y) @ x)) for _ in range(n_perm)]
+    return float(np.quantile(maxima, 0.95))
 
 
 def pic_local_present(
@@ -518,6 +553,22 @@ def lire_onglet(xls: pd.ExcelFile, nom_onglet: str) -> pd.DataFrame:
     return df_clean
 
 
+def lire_journal_defectivite(contenu: bytes) -> pd.DataFrame | None:
+    """Lit le CSV de défectivité (UTF-8 ou Windows-1252, séparateur virgule ou point-virgule)."""
+    colonnes = ["Système / Machine", "Niveau de défectivité"]
+    for encodage in ("utf-8-sig", "cp1252"):
+        for sep in (";", ","):
+            try:
+                df = pd.read_csv(io.BytesIO(contenu), sep=sep, encoding=encodage, dtype=str)
+            except (UnicodeDecodeError, pd.errors.ParserError, pd.errors.EmptyDataError):
+                continue
+            df.columns = [c.strip() for c in df.columns]
+            if set(colonnes) <= set(df.columns):
+                df[colonnes[0]] = df[colonnes[0]].astype(str).str.strip()
+                return df[colonnes].drop_duplicates(subset=colonnes[0], keep="last")
+    return None
+
+
 def analyser_systeme(
     df: pd.DataFrame,
     col_temps: str,
@@ -588,7 +639,8 @@ def analyser_systeme(
 
 
 def generer_pdf_rapport_complet(
-    df_res: pd.DataFrame, resultats_bruts: list[dict], metrique_maitresse: str, unite_amplitude: str
+    df_res: pd.DataFrame, resultats_bruts: list[dict], metrique_maitresse: str, unite_amplitude: str,
+    estimateur: str, f_max: float,
 ) -> bytes:
     """Génère un rapport PDF multi-machines avec ReportLab."""
     if not HAS_REPORTLAB:
@@ -621,13 +673,14 @@ def generer_pdf_rapport_complet(
     )
 
     elements.append(Paragraph("Rapport Global de Diagnostic Électromécanique", title_style))
-    elements.append(Paragraph("Analyse spectrale standardisée (Welch / Bandes % DC) & Corrélation Défectivité", subtitle_style))
+    elements.append(Paragraph(f"Estimateur : {estimateur} | Bandes en % DC & Corrélation Défectivité", subtitle_style))
     elements.append(Paragraph(
         "Note méthodologique : signal issu de la tension moteur DC. Les énergies spectrales sont normalisées "
-        "en % de la tension DC et intégrées jusqu'à 25 Hz (bande commune 50 Hz / 100 Hz). Les systèmes sans "
+        "en % de la tension DC et intégrées jusqu'à la coupure commune choisie. Les systèmes sans "
         "défectivité renseignée sont exclus des calculs de corrélation (aucune imputation à zéro).",
         caveat_style,
     ))
+    elements.append(Paragraph(f"Coupure commune : {f_max:g} Hz", body_style))
 
     elements.append(Paragraph("1. Synthèse du lot actif", heading_style))
     n_machines = len(df_res)
@@ -731,7 +784,8 @@ def generer_pdf_rapport_complet(
 
 
 def generer_html_rapport_complet(
-    df_res: pd.DataFrame, resultats_bruts: list[dict], metrique_maitresse: str, unite_amplitude: str
+    df_res: pd.DataFrame, resultats_bruts: list[dict], metrique_maitresse: str, unite_amplitude: str,
+    estimateur: str, f_max: float,
 ) -> str:
     """Génère un rapport HTML imprimable en PDF."""
     cle_cibles = "cibles_pct_dc" if unite_amplitude == "% DC" else "cibles_v"
@@ -750,7 +804,7 @@ def generer_html_rapport_complet(
     </style></head><body>
     <h1>Rapport Global de Diagnostic Électromécanique</h1>
     <div class="caveat">
-        Signal tension moteur DC — énergies spectrales estimées par méthode de Welch en % DC sur [0.02, 25 Hz].
+        Signal tension moteur DC — estimateur : {estimateur} ; énergies en % DC sur [0.02, {f_max:g} Hz].
         Aucune imputation à zéro des niveaux de défectivité manquants.
     </div>
     <h2>Tableau Synthétique ({len(df_res)} systèmes — tri : {metrique_maitresse})</h2>
@@ -794,7 +848,7 @@ def main() -> None:
         "en `% DC` sur `[0.02 – 25 Hz]` et corrélation sans biais d'imputation."
     )
 
-    st.sidebar.caption("✅ Version active : v2.4")
+    st.sidebar.caption("✅ Version active : v2.5")
     st.sidebar.header("⚙️ Paramètres Spectraux")
 
     mode_label = st.sidebar.radio(
@@ -883,7 +937,7 @@ def main() -> None:
     afficher_seuil = st.sidebar.checkbox("Afficher Moyenne + 1σ", value=True)
     exclure_outliers_corr = st.sidebar.checkbox(
         "Écarter automatiquement les outliers extrêmes de défectivité (> Q3 + 3×IQR) en corrélation",
-        value=True,
+        value=False,
         help="Évite qu'une valeur très éloignée du reste du lot (> Q3 + 3×IQR) "
         "n'écrase à lui seul toute la régression linéaire Pearson.",
     )
@@ -897,7 +951,7 @@ def main() -> None:
         st.info("👈 Importe le fichier Excel des signaux moteurs (et optionnellement le CSV de défectivité) dans la barre latérale.")
         return
 
-    resultats, erreurs = _analyser_fichier_cache_v24(
+    resultats, erreurs = _analyser_fichier_cache_v25(
         uploaded_file.getvalue(),
         mode_calcul.value,
         unite_temps.value,
@@ -961,17 +1015,14 @@ def main() -> None:
     # Lecture du CSV de défectivité SANS imputation à 0 des absents !
     df_defect_importe = pd.DataFrame(columns=["Système / Machine", "Niveau de défectivité"])
     if fichier_defectivite is not None:
-        for kwargs_lecture in ({"sep": ",", "decimal": "."}, {"sep": ";", "decimal": ","}):
-            try:
-                fichier_defectivite.seek(0)
-                cand = pd.read_csv(fichier_defectivite, dtype=str, **kwargs_lecture)
-                cand.columns = [c.strip() for c in cand.columns]
-                if "Niveau de défectivité" in cand.columns and "Système / Machine" in cand.columns:
-                    cand["Système / Machine"] = cand["Système / Machine"].astype(str).str.strip()
-                    df_defect_importe = cand[["Système / Machine", "Niveau de défectivité"]]
-                    break
-            except Exception:
-                continue
+        cand = lire_journal_defectivite(fichier_defectivite.getvalue())
+        if cand is None:
+            st.error(
+                "Journal de défectivité non lu : colonnes « Système / Machine » et "
+                "« Niveau de défectivité » introuvables."
+            )
+        else:
+            df_defect_importe = cand
 
     df_res = df_res.merge(df_defect_importe, on="Système / Machine", how="left")
     # Conversion numérique propre : les valeurs absentes restent NaN (et non 0.0 !)
@@ -986,6 +1037,17 @@ def main() -> None:
         "restent **vides (`None` / `NaN`)** et ne sont plus forcés à `0`. Tu peux saisir ou modifier une "
         "valeur directement dans la colonne **Niveau de défectivité**."
     )
+
+    # Les saisies manuelles sont mémorisées par nom de machine, pour chaque fichier signaux
+    saisies = st.session_state.setdefault("saisies", {}).setdefault(uploaded_file.name, {})
+    for i, nom in enumerate(df_res["Système / Machine"]):
+        for colonne, valeur in saisies.get(nom, {}).items():
+            df_res.loc[i, colonne] = np.nan if valeur is None else valeur
+    noms_lignes = df_res["Système / Machine"].tolist()
+
+    def _memoriser_saisies() -> None:
+        for i, modifs in st.session_state["editeur_tableau_v2"]["edited_rows"].items():
+            saisies.setdefault(noms_lignes[int(i)], {}).update(modifs)
 
     colonnes_bloquees = [c for c in df_res.columns if c not in ("Niveau de défectivité", "Exclure")]
     df_res = st.data_editor(
@@ -1003,6 +1065,7 @@ def main() -> None:
             ),
         },
         key="editeur_tableau_v2",
+        on_change=_memoriser_saisies,
     )
 
     df_actif = df_res[~df_res["Exclure"]].reset_index(drop=True)
@@ -1224,10 +1287,19 @@ def main() -> None:
                     "p-value Pearson": round(float(pp), 4),
                     "Spearman ρ": round(float(rs), 3),
                     "p-value Spearman": round(float(ps), 4),
-                    "Significatif (p < 0.05)": "✅ Oui" if (pp < 0.05 and ps < 0.05) else ("⚠️ Partiel" if min(pp, ps) < 0.05 else "❌ Non"),
+                    "_pp": float(pp),
+                    "_ps": float(ps),
                 })
 
-            df_stats_corr = pd.DataFrame(lignes_stats).sort_values(
+            df_stats_corr = pd.DataFrame(lignes_stats)
+            qp = corriger_bh(df_stats_corr.pop("_pp").to_numpy())
+            qs = corriger_bh(df_stats_corr.pop("_ps").to_numpy())
+            df_stats_corr["q Pearson (BH)"] = qp.round(4)
+            df_stats_corr["q Spearman (BH)"] = qs.round(4)
+            df_stats_corr["Significatif après correction (q < 0.05)"] = np.select(
+                [(qp < 0.05) & (qs < 0.05), (qp < 0.05) | (qs < 0.05)], ["✅ Oui", "⚠️ Partiel"], "❌ Non"
+            )
+            df_stats_corr = df_stats_corr.sort_values(
                 by="Spearman ρ", key=lambda s: s.abs(), ascending=False
             ).reset_index(drop=True)
 
@@ -1325,14 +1397,6 @@ def main() -> None:
                                     showlegend=False,
                                     hoverinfo="skip",
                                 )
-                        else:
-                            # Si aucune référence trouvée, positionnement sur la droite OLS (ou médiane X)
-                            x_proj = float((val_y - ordonnee) / pente) if abs(pente) > 1e-9 else float(np.median(xv))
-                            x_proj = float(np.clip(x_proj, xv.min(), xv.max()))
-                            essais_x.append(x_proj)
-                            essais_y.append(val_y)
-                            essais_txt.append(f"{nom_e} (proj.)")
-
                     if essais_x:
                         fig_sc1.add_scatter(
                             x=essais_x,
@@ -1398,10 +1462,6 @@ def main() -> None:
                                 showlegend=False,
                                 hoverinfo="skip",
                             )
-                        else:
-                            rg_x.append(float(np.median(xr)))
-                            rg_y.append(rang_y_eq)
-                            rg_txt.append(f"{nom_e} (proj.)")
                     if rg_x:
                         fig_sc2.add_scatter(
                             x=rg_x,
@@ -1606,6 +1666,13 @@ def main() -> None:
             fig_cs.data[0].showlegend = True
             fig_cs.add_scatter(x=freq_grid, y=s_arr, mode="lines", name="Spearman ρ", line=dict(dash="dot"))
             fig_cs.add_hline(y=0, line_color="gray", opacity=0.4)
+            seuil_perm = seuil_permutation_spearman(spectres_ord, def_ord, freq_grid)
+            for y_s in (seuil_perm, -seuil_perm):
+                fig_cs.add_hline(y=y_s, line_dash="dash", line_color="red", opacity=0.6)
+            st.caption(
+                f"Traits rouges : |ρ| = {seuil_perm:.2f}, seuil à 95 % par permutations sur l'ensemble des "
+                "fréquences. En dessous, un pic de ρ est compatible avec le hasard."
+            )
             st.plotly_chart(fig_cs, use_container_width=True)
 
             # Candidats cohérents (Pearson & Spearman > 0.5 ou < -0.5 + pic physique présent sur >= 40% du parc)
@@ -1623,6 +1690,7 @@ def main() -> None:
                         "Spearman ρ": round(sv, 3),
                         "Pearson r": round(pv, 3),
                         "Machines avec vrai pic (%)": round(pres, 1),
+                        "Dépasse le seuil permutations": "✅" if abs(sv) > seuil_perm else "❌",
                         "Cinématique proche": f"≈ {nom_pr} ({ec*100:.1f}%)" if nom_pr else "Aucune",
                     })
             if lignes_cand:
@@ -1646,8 +1714,12 @@ def main() -> None:
             use_container_width=True,
         )
     with ce2:
-        if HAS_REPORTLAB:
-            pdf_b = generer_pdf_rapport_complet(df_actif, resultats_actifs, metrique_maitresse, unite_amplitude)
+        if not st.checkbox("Préparer le rapport complet"):
+            pass
+        elif HAS_REPORTLAB:
+            pdf_b = generer_pdf_rapport_complet(
+                df_actif, resultats_actifs, metrique_maitresse, unite_amplitude, mode_label, f_max_commune
+            )
             st.download_button(
                 "📄 Télécharger le Rapport Complet (PDF)",
                 data=pdf_b,
@@ -1656,7 +1728,9 @@ def main() -> None:
                 use_container_width=True,
             )
         else:
-            html_s = generer_html_rapport_complet(df_actif, resultats_actifs, metrique_maitresse, unite_amplitude)
+            html_s = generer_html_rapport_complet(
+                df_actif, resultats_actifs, metrique_maitresse, unite_amplitude, mode_label, f_max_commune
+            )
             st.download_button(
                 "📄 Télécharger le Rapport Complet (HTML)",
                 data=html_s.encode("utf-8"),
@@ -1667,7 +1741,7 @@ def main() -> None:
 
 
 @st.cache_data(show_spinner=False)
-def _analyser_fichier_cache_v24(
+def _analyser_fichier_cache_v25(
     file_bytes: bytes,
     mode_value: str,
     unite_value: str,
