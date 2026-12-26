@@ -461,33 +461,48 @@ def proportion_machines_avec_pic(
     return float(np.mean(presences)) * 100.0
 
 
+def _convertir_serie_numerique(serie: pd.Series) -> pd.Series:
+    """Convertit une série (potentiellement texte avec virgules ou lignes d'en-tête) en float."""
+    if pd.api.types.is_numeric_dtype(serie):
+        return serie.astype(float)
+    s_txt = serie.astype(str).str.strip().str.replace(",", ".", regex=False)
+    return pd.to_numeric(s_txt, errors="coerce")
+
+
 def lire_onglet(xls: pd.ExcelFile, nom_onglet: str) -> pd.DataFrame:
     """
-    Lit un onglet Excel et nettoie les noms de colonnes (gère les en-têtes
-    vides ou constitués d'espaces comme sur l'onglet A32A).
+    Lit un onglet Excel de manière robuste :
+    - gère les en-têtes vides, constitués d'espaces (ex. A32A) ou dupliqués,
+    - tolère des lignes de métadonnées/unités en tête d'onglet ou des virgules décimales
+      (fichiers bruts non nettoyés) en convertissant automatiquement les 2 premières
+      colonnes exploitables en numérique.
     """
-    df = pd.read_excel(xls, sheet_name=nom_onglet)
-    nouvelles_cols = []
-    for idx, col in enumerate(df.columns):
-        nom_propre = str(col).strip()
-        if not nom_propre or nom_propre.startswith("Unnamed"):
-            nom_propre = "temps_ms" if idx == 0 else f"signal_{idx}"
-        nouvelles_cols.append(nom_propre)
-    df.columns = nouvelles_cols
+    df_raw = pd.read_excel(xls, sheet_name=nom_onglet)
+    if df_raw.shape[1] < 2:
+        raise OngletInvalideError(f"L'onglet '{nom_onglet}' contient moins de 2 colonnes.")
 
-    if len(df.columns) < 2:
-        raise OngletInvalideError(f"L'onglet '{nom_onglet}' contient moins de 2 colonnes exploitables.")
+    # Sélection par position (iloc) pour éviter tout bug en cas de noms de colonnes dupliqués
+    s_temps = _convertir_serie_numerique(df_raw.iloc[:, 0])
+    s_sig = _convertir_serie_numerique(df_raw.iloc[:, 1])
 
-    col_temps, col_sig = df.columns[0], df.columns[1]
-    if not pd.api.types.is_numeric_dtype(df[col_temps]):
+    masque_valide = s_temps.notna() & s_sig.notna()
+    n_valides = int(masque_valide.sum())
+    if n_valides < 16:
         raise OngletInvalideError(
-            f"L'onglet '{nom_onglet}' : la colonne temps ('{col_temps}') n'est pas numérique."
+            f"L'onglet '{nom_onglet}' ne contient pas assez de couples numériques (temps, signal) "
+            f"valides dans ses 2 premières colonnes ({n_valides} lignes numériques trouvées)."
         )
-    if not pd.api.types.is_numeric_dtype(df[col_sig]):
-        raise OngletInvalideError(
-            f"L'onglet '{nom_onglet}' : la colonne signal ('{col_sig}') n'est pas numérique."
-        )
-    return df
+
+    nom_c0 = str(df_raw.columns[0]).strip() or "temps"
+    nom_c1 = str(df_raw.columns[1]).strip() or "signal"
+    if nom_c1 == nom_c0:
+        nom_c1 = f"{nom_c1}_signal"
+
+    df_clean = pd.DataFrame({
+        nom_c0: s_temps[masque_valide].to_numpy(dtype=float),
+        nom_c1: s_sig[masque_valide].to_numpy(dtype=float),
+    })
+    return df_clean
 
 
 def analyser_systeme(
@@ -878,7 +893,10 @@ def main() -> None:
     )
 
     if erreurs:
-        with st.expander(f"⚠️ {len(erreurs)} onglet(s) ignoré(s)", expanded=False):
+        with st.expander(
+            f"⚠️ {len(erreurs)} onglet(s) ignoré(s) — cliquer pour voir le détail",
+            expanded=(len(resultats) == 0),
+        ):
             for err in erreurs:
                 st.warning(err)
 
