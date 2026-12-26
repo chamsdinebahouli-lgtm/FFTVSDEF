@@ -1,23 +1,18 @@
 """
-app_diagnostic_asm_v2.py
-------------------------
-Analyseur Électrique DC & Diagnostic Spectral ASM400 - Version 2 corrigée (Streamlit).
+app.py
+------
+Analyseur Électrique DC & Diagnostic Spectral Électromécanique - Application Streamlit (v2.4).
 
-Principales améliorations v2 :
+Principales fonctionnalités :
 1. Estimateur spectral de Welch (fenêtre fixe en secondes, Hanning, recouvrement 50 %)
-   pour éliminer le biais de durée d'enregistrement (ex. 130 s vs 1200 s) et de fréquence
-   d'échantillonnage (50 Hz vs 100 Hz).
-2. Suppression de l'imputation `.fillna(0)` sur la défectivité : les essais sans constat
-   terrain (ex. New_Door, avchgtdoor, Pedestal, chgt_mot) restent à NaN et ne faussent
-   plus les régressions Pearson / Spearman. Affichage des p-values et filtre optionnel
-   des valeurs extrêmes (> 3 IQR).
+   indépendant de la durée totale d'enregistrement et de la fréquence d'échantillonnage.
+2. Gestion dédiée des essais d'intervention sans défectivité mesurée : exclus du calcul
+   des coefficients Pearson / Spearman (aucune imputation artificielle à 0), mais projetés
+   visuellement sur les graphiques et comparés à leur système de référence avant/après essai.
 3. Énergies RMS par bandes fréquentielles physiques en % DC (0.02-1 Hz, 1-10 Hz, 10-25 Hz),
-   bornées à 25 Hz (Nyquist commun 50 Hz / 100 Hz), et remplacement de l'ancien ratio de
-   distorsion inversé par des indicateurs physiques cohérents (RMS AC % DC, THD harmonique
-   du 2nd étage 3.68 Hz, Concentration du pic dominant).
-4. Cinématique ASM400 corrigée (ajout poulie/courroie 0.0556 Hz, distinction 2nd étage
-   3.68 Hz vs 1er étage 12.33 Hz) et tolérance fréquentielle hybride adaptée aux basses
-   fréquences.
+   bornées à la fréquence de coupure commune, THD harmonique et part de bruit hors-pic.
+4. Suivi des fréquences cinématiques de la chaîne de transmission et détection automatique
+   des pics spectraux.
 """
 
 from __future__ import annotations
@@ -371,6 +366,23 @@ def verifier_duree_et_resolution(
     return None
 
 
+
+def trouver_systeme_reference(nom_essai: str, noms_connus: list[str]) -> str | None:
+    """
+    Rattache automatiquement un onglet d'essai/intervention à son système de
+    référence lorsque son nom commence par l'identifiant d'un système connu
+    (en choisissant le préfixe correspondant le plus long).
+    """
+    nom_clean = nom_essai.strip().lower()
+    candidats = [
+        n for n in noms_connus
+        if n != nom_essai and nom_clean.startswith(n.strip().lower())
+    ]
+    if not candidats:
+        return None
+    return max(candidats, key=len)
+
+
 def identifier_frequence_cible_proche(
     freq_detectee: float, freqs_cibles: dict[str, float], tolerance_relative: float = 0.05
 ) -> tuple[str | None, float | None]:
@@ -473,7 +485,7 @@ def _convertir_serie_numerique(serie: pd.Series) -> pd.Series:
 def lire_onglet(xls: pd.ExcelFile, nom_onglet: str) -> pd.DataFrame:
     """
     Lit un onglet Excel de manière robuste :
-    - gère les en-têtes vides, constitués d'espaces (ex. A32A) ou dupliqués,
+    - gère les en-têtes vides, constitués uniquement d'espaces ou dupliqués,
     - tolère des lignes de métadonnées/unités en tête d'onglet ou des virgules décimales
       (fichiers bruts non nettoyés) en convertissant automatiquement les 2 premières
       colonnes exploitables en numérique.
@@ -608,7 +620,7 @@ def generer_pdf_rapport_complet(
         textColor=colors.HexColor("#92400E"), spaceAfter=10,
     )
 
-    elements.append(Paragraph("Rapport Global de Diagnostic Électromécanique ASM400 (v2)", title_style))
+    elements.append(Paragraph("Rapport Global de Diagnostic Électromécanique", title_style))
     elements.append(Paragraph("Analyse spectrale standardisée (Welch / Bandes % DC) & Corrélation Défectivité", subtitle_style))
     elements.append(Paragraph(
         "Note méthodologique : signal issu de la tension moteur DC. Les énergies spectrales sont normalisées "
@@ -724,7 +736,7 @@ def generer_html_rapport_complet(
     """Génère un rapport HTML imprimable en PDF."""
     cle_cibles = "cibles_pct_dc" if unite_amplitude == "% DC" else "cibles_v"
     html = f"""<!DOCTYPE html>
-    <html><head><meta charset="utf-8"><title>Rapport Diagnostic ASM400 v2</title>
+    <html><head><meta charset="utf-8"><title>Rapport Global de Diagnostic Électromécanique</title>
     <style>
         body {{ font-family: Arial, sans-serif; margin: 28px; color: #1F2937; }}
         h1 {{ color: #1E3A8A; text-align: center; }}
@@ -736,7 +748,7 @@ def generer_html_rapport_complet(
         .caveat {{ background: #FFFBEB; border-left: 4px solid #B45309; padding: 10px; font-size: 12px; }}
         .page-break {{ page-break-before: always; }}
     </style></head><body>
-    <h1>Rapport Global de Diagnostic Électromécanique ASM400 (v2)</h1>
+    <h1>Rapport Global de Diagnostic Électromécanique</h1>
     <div class="caveat">
         Signal tension moteur DC — énergies spectrales estimées par méthode de Welch en % DC sur [0.02, 25 Hz].
         Aucune imputation à zéro des niveaux de défectivité manquants.
@@ -760,9 +772,9 @@ def generer_html_rapport_complet(
 # INTERFACE STREAMLIT (v2)
 # =============================================================================
 
-# Cinématique réelle ASM400 corrigée (cf. Schéma Cinématique Boat Rotation)
+# Fréquences cinématiques de la chaîne d'entraînement
 FREQS_CIBLES = {
-    "Rotation Boat 1 tr/min (0.0167 Hz)": 1.0 / 60.0,
+    "Rotation lente 1 tr/min (0.0167 Hz)": 1.0 / 60.0,
     "Poulie / Courroie 50/15 (0.0556 Hz)": (1.0 / 60.0) * (50.0 / 15.0),
     "2nd étage réducteur 221 tr/min (3.68 Hz)": 3.68,
     "1er étage réducteur 740 tr/min (12.33 Hz)": 12.33,
@@ -774,15 +786,15 @@ def main() -> None:
     if "freqs_perso" not in st.session_state:
         st.session_state["freqs_perso"] = {}
 
-    st.set_page_config(page_title="Diagnostic ASM400 DC & Welch v2", layout="wide")
-    st.title("⚡ Diagnostic Électromécanique ASM400 — Analyse Spectrale Welch & Défectivité (v2)")
+    st.set_page_config(page_title="Diagnostic Électromécanique DC & Spectre", layout="wide")
+    st.title("⚡ Diagnostic Électromécanique — Analyse Spectrale Welch & Défectivité")
     st.write(
-        "Analyse standardisée de la tension moteur Boat Rotation : estimation PSD de Welch "
+        "Analyse standardisée de la tension moteur DC : estimation PSD de Welch "
         "(insensible aux écarts de durée d'enregistrement), énergies par bandes fréquentielles "
         "en `% DC` sur `[0.02 – 25 Hz]` et corrélation sans biais d'imputation."
     )
 
-    st.sidebar.caption("✅ Version active : v2.3")
+    st.sidebar.caption("✅ Version active : v2.4")
     st.sidebar.header("⚙️ Paramètres Spectraux")
 
     mode_label = st.sidebar.radio(
@@ -872,7 +884,7 @@ def main() -> None:
     exclure_outliers_corr = st.sidebar.checkbox(
         "Écarter automatiquement les outliers extrêmes de défectivité (> Q3 + 3×IQR) en corrélation",
         value=True,
-        help="Évite qu'un point aberrant isolé (ex. A21B = 262.8 contre 2–18 sur le reste du parc) "
+        help="Évite qu'une valeur très éloignée du reste du lot (> Q3 + 3×IQR) "
         "n'écrase à lui seul toute la régression linéaire Pearson.",
     )
 
@@ -885,7 +897,7 @@ def main() -> None:
         st.info("👈 Importe le fichier Excel des signaux moteurs (et optionnellement le CSV de défectivité) dans la barre latérale.")
         return
 
-    resultats, erreurs = _analyser_fichier_cache_v23(
+    resultats, erreurs = _analyser_fichier_cache_v24(
         uploaded_file.getvalue(),
         mode_calcul.value,
         unite_temps.value,
@@ -910,7 +922,7 @@ def main() -> None:
     if alertes_globales:
         with st.expander("ℹ️ Avertissements durée d'acquisition / résolution basse fréquence", expanded=False):
             st.caption(
-                "Pour caractériser proprement le tour de porte à 1 tr/min (période 60 s), "
+                "Pour caractériser proprement la rotation lente à 1 tr/min (période 60 s), "
                 "privilégier des enregistrements ≥ 300 à 600 s (5 à 10 tours complets)."
             )
             for nom, comps in alertes_globales.items():
@@ -1060,22 +1072,37 @@ def main() -> None:
     ])
 
     with tab1:
+        df_tab1 = df_actif.copy()
+        df_tab1["Statut Défectivité"] = np.where(
+            df_tab1["Niveau de défectivité"].notna(),
+            "Système évalué (défectivité connue)",
+            "Essai / Intervention (en attente résultat)",
+        )
         fig_global = px.bar(
-            df_actif,
+            df_tab1,
             x="Système / Machine",
             y=metrique_maitresse,
-            title=f"Classement du parc — {metrique_maitresse}",
+            title=f"Classement du parc & positionnement des essais — {metrique_maitresse}",
             text_auto=".3f",
             category_orders={"Système / Machine": ordre_sys},
-            color=metrique_maitresse,
-            color_continuous_scale="Viridis",
+            color="Statut Défectivité",
+            color_discrete_map={
+                "Système évalué (défectivité connue)": "#1E3A8A",
+                "Essai / Intervention (en attente résultat)": "#D97706",
+            },
         )
-        val_moy = df_actif[metrique_maitresse].mean()
-        val_std = df_actif[metrique_maitresse].std()
-        if afficher_moyenne:
+        # Moyenne et écart-type calculés sur les systèmes de référence (ou sur tout le lot si aucun DEF)
+        serie_ref_stats = (
+            df_tab1.loc[df_tab1["Niveau de défectivité"].notna(), metrique_maitresse]
+            if df_tab1["Niveau de défectivité"].notna().any()
+            else df_tab1[metrique_maitresse]
+        )
+        val_moy = serie_ref_stats.mean()
+        val_std = serie_ref_stats.std()
+        if afficher_moyenne and not pd.isna(val_moy):
             fig_global.add_hline(
                 y=val_moy, line_dash="dash", line_color="blue",
-                annotation_text=f"Moyenne: {val_moy:.3f}",
+                annotation_text=f"Moyenne parc évalué: {val_moy:.3f}",
             )
         if afficher_seuil and not pd.isna(val_std):
             fig_global.add_hline(
@@ -1128,7 +1155,7 @@ def main() -> None:
                     color="Composante Cinématique",
                     barmode="stack",
                     category_orders={"Système / Machine": ordre_stack},
-                    title="Amplitudes aux 5 fréquences cinématiques ASM400",
+                    title="Amplitudes aux fréquences cinématiques cibles",
                 )
                 st.plotly_chart(fig_stack, use_container_width=True)
 
@@ -1166,7 +1193,7 @@ def main() -> None:
         st.markdown("#### Corrélation avec la Défectivité Terrain (uniquement sur systèmes renseignés)")
         if sans_def:
             st.info(
-                f"ℹ️ **{len(sans_def)} onglet(s) sans défectivité ignoré(s)** (aucune imputation à 0) : "
+                f"ℹ️ **{len(sans_def)} essai(s) en attente de défectivité** (exclus du calcul de r/ρ pour éviter tout biais, mais **positionnés en orange sur les graphiques et comparés Avant/Après ci-dessous**) : "
                 f"{', '.join(sans_def)}."
             )
         if outliers_ecartes:
@@ -1226,8 +1253,25 @@ def main() -> None:
             st.plotly_chart(fig_bar_corr, use_container_width=True)
             st.dataframe(df_stats_corr, use_container_width=True, hide_index=True)
 
-            ind_focus = st.selectbox("Inspecter le nuage de points pour :", options=df_stats_corr["Indicateur"].tolist())
+            ind_focus = st.selectbox("Inspecter le nuage de points & le positionnement des essais pour :", options=df_stats_corr["Indicateur"].tolist())
             row_f = df_stats_corr[df_stats_corr["Indicateur"] == ind_focus].iloc[0]
+
+            df_essais = df_actif[df_actif["Niveau de défectivité"].isna()].copy()
+            noms_evalues_tous = df_actif.loc[df_actif["Niveau de défectivité"].notna(), "Système / Machine"].tolist()
+            def_par_systeme = dict(
+                zip(
+                    df_actif.loc[df_actif["Niveau de défectivité"].notna(), "Système / Machine"],
+                    df_actif.loc[df_actif["Niveau de défectivité"].notna(), "Niveau de défectivité"],
+                )
+            )
+            ind_par_systeme = dict(zip(df_actif["Système / Machine"], df_actif[ind_focus]))
+
+            afficher_essais_scatter = True
+            if not df_essais.empty:
+                afficher_essais_scatter = st.checkbox(
+                    "Positionner visuellement les onglets d'essais/interventions sur les graphiques (sans modifier le calcul de corrélation)",
+                    value=True,
+                )
 
             cs1, cs2 = st.columns(2)
             with cs1:
@@ -1238,13 +1282,69 @@ def main() -> None:
                     text="Système / Machine",
                     title=f"Valeurs brutes (Pearson r = {row_f['Pearson r']:.3f}, p = {row_f['p-value Pearson']:.3f})",
                 )
-                # Droite de régression linéaire via numpy.polyfit (sans dépendance statsmodels)
+                fig_sc1.data[0].name = "Systèmes évalués"
+                fig_sc1.data[0].showlegend = True
+                fig_sc1.data[0].marker.update(size=9, color="#1E3A8A")
+
                 xv = df_corr_base["Niveau de défectivité"].to_numpy(dtype=float)
                 yv = df_corr_base[ind_focus].to_numpy(dtype=float)
                 pente, ordonnee = np.polyfit(xv, yv, 1)
                 x_line = np.linspace(xv.min(), xv.max(), 50)
-                fig_sc1.add_scatter(x=x_line, y=pente * x_line + ordonnee, mode="lines", name="Régression OLS")
-                fig_sc1.update_traces(textposition="top center", selector=dict(mode="markers+text"))
+                fig_sc1.add_scatter(
+                    x=x_line, y=pente * x_line + ordonnee, mode="lines",
+                    name="Régression OLS", line=dict(color="#2563EB", width=2),
+                )
+
+                # Positionnement visuel des essais sans défectivité :
+                # - s'ils sont rattachés à une machine de référence (ex. préfixe commun), on les place
+                #   à l'abscisse X de cette machine de référence avec une flèche verticale Avant -> Après !
+                # - sinon, on trace leur niveau horizontal Y sur toute la largeur du parc.
+                if afficher_essais_scatter and not df_essais.empty:
+                    essais_x, essais_y, essais_txt = [], [], []
+                    for _, r_ess in df_essais.iterrows():
+                        nom_e = str(r_ess["Système / Machine"])
+                        val_y = float(r_ess[ind_focus])
+                        parent = trouver_systeme_reference(nom_e, noms_evalues_tous)
+                        # Ligne horizontale repérant le niveau de l'essai par rapport à tout le parc
+                        fig_sc1.add_hline(
+                            y=val_y, line_dash="dot", line_color="#D97706", opacity=0.45,
+                        )
+                        if parent is not None and parent in def_par_systeme:
+                            x_ref = float(def_par_systeme[parent])
+                            y_ref = float(ind_par_systeme[parent])
+                            essais_x.append(x_ref)
+                            essais_y.append(val_y)
+                            essais_txt.append(f"{nom_e}")
+                            # Segment vertical reliant l'état initial de la machine à l'essai
+                            if parent in set(df_corr_base["Système / Machine"]):
+                                fig_sc1.add_scatter(
+                                    x=[x_ref, x_ref],
+                                    y=[y_ref, val_y],
+                                    mode="lines",
+                                    line=dict(color="#D97706", width=1.5, dash="dash"),
+                                    showlegend=False,
+                                    hoverinfo="skip",
+                                )
+                        else:
+                            # Si aucune référence trouvée, positionnement sur la droite OLS (ou médiane X)
+                            x_proj = float((val_y - ordonnee) / pente) if abs(pente) > 1e-9 else float(np.median(xv))
+                            x_proj = float(np.clip(x_proj, xv.min(), xv.max()))
+                            essais_x.append(x_proj)
+                            essais_y.append(val_y)
+                            essais_txt.append(f"{nom_e} (proj.)")
+
+                    if essais_x:
+                        fig_sc1.add_scatter(
+                            x=essais_x,
+                            y=essais_y,
+                            mode="markers+text",
+                            text=essais_txt,
+                            textposition="bottom left",
+                            marker=dict(color="#D97706", size=11, symbol="diamond"),
+                            name="Essais / Interventions (hors calcul r)",
+                        )
+
+                fig_sc1.update_traces(textposition="top center", selector=dict(name="Systèmes évalués"))
                 st.plotly_chart(fig_sc1, use_container_width=True)
 
             with cs2:
@@ -1260,13 +1360,151 @@ def main() -> None:
                     text="Système / Machine",
                     title=f"Rangs monotones (Spearman ρ = {row_f['Spearman ρ']:.3f}, p = {row_f['p-value Spearman']:.3f})",
                 )
+                fig_sc2.data[0].name = "Systèmes évalués"
+                fig_sc2.data[0].showlegend = True
+                fig_sc2.data[0].marker.update(size=9, color="#1E3A8A")
+
                 xr = df_rg["Rang Défectivité"].to_numpy(dtype=float)
                 yr = df_rg[f"Rang {ind_focus}"].to_numpy(dtype=float)
                 pr, or_ = np.polyfit(xr, yr, 1)
                 xl_r = np.linspace(xr.min(), xr.max(), 50)
-                fig_sc2.add_scatter(x=xl_r, y=pr * xl_r + or_, mode="lines", name="Tendance rangs")
-                fig_sc2.update_traces(textposition="top center", selector=dict(mode="markers+text"))
+                fig_sc2.add_scatter(
+                    x=xl_r, y=pr * xl_r + or_, mode="lines",
+                    name="Tendance rangs", line=dict(color="#2563EB", width=2),
+                )
+
+                if afficher_essais_scatter and not df_essais.empty:
+                    rang_def_map = dict(zip(df_rg["Système / Machine"], df_rg["Rang Défectivité"]))
+                    valeurs_y_ref_triees = np.sort(yv)
+                    rg_x, rg_y, rg_txt = [], [], []
+                    for _, r_ess in df_essais.iterrows():
+                        nom_e = str(r_ess["Système / Machine"])
+                        val_y = float(r_ess[ind_focus])
+                        # Rang équivalent interpolé parmi les machines évaluées (de 1 à N)
+                        rang_y_eq = float(np.interp(val_y, valeurs_y_ref_triees, np.linspace(1.0, len(yv), len(yv))))
+                        parent = trouver_systeme_reference(nom_e, list(rang_def_map.keys()))
+                        fig_sc2.add_hline(y=rang_y_eq, line_dash="dot", line_color="#D97706", opacity=0.45)
+                        if parent is not None:
+                            x_r_ref = float(rang_def_map[parent])
+                            y_r_ref = float(df_rg.loc[df_rg["Système / Machine"] == parent, f"Rang {ind_focus}"].iloc[0])
+                            rg_x.append(x_r_ref)
+                            rg_y.append(rang_y_eq)
+                            rg_txt.append(nom_e)
+                            fig_sc2.add_scatter(
+                                x=[x_r_ref, x_r_ref],
+                                y=[y_r_ref, rang_y_eq],
+                                mode="lines",
+                                line=dict(color="#D97706", width=1.5, dash="dash"),
+                                showlegend=False,
+                                hoverinfo="skip",
+                            )
+                        else:
+                            rg_x.append(float(np.median(xr)))
+                            rg_y.append(rang_y_eq)
+                            rg_txt.append(f"{nom_e} (proj.)")
+                    if rg_x:
+                        fig_sc2.add_scatter(
+                            x=rg_x,
+                            y=rg_y,
+                            mode="markers+text",
+                            text=rg_txt,
+                            textposition="bottom left",
+                            marker=dict(color="#D97706", size=11, symbol="diamond"),
+                            name="Essais / Interventions (rang équivalent)",
+                        )
+
+                fig_sc2.update_traces(textposition="top center", selector=dict(name="Systèmes évalués"))
                 st.plotly_chart(fig_sc2, use_container_width=True)
+
+            # -----------------------------------------------------------------
+            # TABLEAU & GRAPHIQUE DÉDIÉS : EFFET DES INTERVENTIONS AVANT / APRÈS
+            # -----------------------------------------------------------------
+            if not df_essais.empty:
+                st.markdown("---")
+                st.markdown("#### 🛠️ Positionnement & Effet des Interventions (systèmes en attente de défectivité)")
+                st.caption(
+                    "Chaque essai sans défectivité est automatiquement comparé à son **système de référence** "
+                    "(détecté par préfixe commun, modifiable ci-dessous) ainsi qu'à la **médiane du parc évalué**. "
+                    "Cela permet de visualiser immédiatement l'effet mécanique d'une intervention avant le retour "
+                    "des mesures de défectivité, sans biaiser les corrélations."
+                )
+
+                moy_parc = float(df_corr_base[ind_focus].mean())
+                med_parc = float(df_corr_base[ind_focus].median())
+                lignes_interv = []
+                familles_a_tracer: set[str] = set()
+
+                for _, r_ess in df_essais.iterrows():
+                    nom_e = str(r_ess["Système / Machine"])
+                    val_e = float(r_ess[ind_focus])
+                    parent = trouver_systeme_reference(nom_e, df_actif["Système / Machine"].tolist())
+                    # Percentile équivalent au sein du parc évalué
+                    pct_parc = float(np.mean(yv <= val_e) * 100.0)
+
+                    if parent is not None and parent in ind_par_systeme:
+                        val_ref = float(ind_par_systeme[parent])
+                        delta_abs = val_e - val_ref
+                        delta_pct = (delta_abs / abs(val_ref) * 100.0) if abs(val_ref) > 1e-9 else 0.0
+                        def_init = def_par_systeme.get(parent, float("nan"))
+                        familles_a_tracer.add(parent)
+                        familles_a_tracer.add(nom_e)
+                        lignes_interv.append({
+                            "Essai / Intervention": nom_e,
+                            "Système de référence": parent,
+                            "Défectivité initiale réf.": round(float(def_init), 3) if not pd.isna(def_init) else None,
+                            f"{ind_focus} (Réf.)": round(val_ref, 4),
+                            f"{ind_focus} (Essai)": round(val_e, 4),
+                            "Évolution vs Réf. (%)": f"{delta_pct:+.1f} %",
+                            "Écart vs Médiane parc (%)": f"{((val_e - med_parc) / abs(med_parc) * 100.0) if abs(med_parc) > 1e-9 else 0.0:+.1f} %",
+                            "Position dans le parc évalué": f"Percentile {pct_parc:.0f}% (médiane={med_parc:.3f}, moy={moy_parc:.3f})",
+                        })
+                    else:
+                        familles_a_tracer.add(nom_e)
+                        lignes_interv.append({
+                            "Essai / Intervention": nom_e,
+                            "Système de référence": "Non détecté",
+                            "Défectivité initiale réf.": None,
+                            f"{ind_focus} (Réf.)": None,
+                            f"{ind_focus} (Essai)": round(val_e, 4),
+                            "Évolution vs Réf. (%)": "N/A",
+                            "Écart vs Médiane parc (%)": f"{((val_e - med_parc) / abs(med_parc) * 100.0) if abs(med_parc) > 1e-9 else 0.0:+.1f} %",
+                            "Position dans le parc évalué": f"Percentile {pct_parc:.0f}% (médiane={med_parc:.3f}, moy={moy_parc:.3f})",
+                        })
+
+                df_interv = pd.DataFrame(lignes_interv)
+                st.dataframe(df_interv, use_container_width=True, hide_index=True)
+
+                # Graphique comparatif Avant / Après regroupé par machine de référence
+                df_comp_fam = df_actif[df_actif["Système / Machine"].isin(familles_a_tracer)].copy()
+                if not df_comp_fam.empty:
+                    df_comp_fam["Famille"] = df_comp_fam["Système / Machine"].apply(
+                        lambda n: trouver_systeme_reference(str(n), df_actif["Système / Machine"].tolist()) or str(n)
+                    )
+                    df_comp_fam["État"] = np.where(
+                        df_comp_fam["Niveau de défectivité"].notna(),
+                        "État de référence (évalué)",
+                        "Essai / Intervention",
+                    )
+                    df_comp_fam = df_comp_fam.sort_values(["Famille", "État", "Système / Machine"])
+                    fig_interv = px.bar(
+                        df_comp_fam,
+                        x="Système / Machine",
+                        y=ind_focus,
+                        color="État",
+                        facet_col="Famille",
+                        text_auto=".3f",
+                        color_discrete_map={
+                            "État de référence (évalué)": "#1E3A8A",
+                            "Essai / Intervention": "#D97706",
+                        },
+                        title=f"Comparaison directe Avant / Après par système — {ind_focus}",
+                    )
+                    fig_interv.update_xaxes(matches=None, showticklabels=True)
+                    fig_interv.add_hline(
+                        y=med_parc, line_dash="dash", line_color="#059669",
+                        annotation_text=f"Médiane parc: {med_parc:.3f}",
+                    )
+                    st.plotly_chart(fig_interv, use_container_width=True)
 
     with tab5:
         st.markdown("#### Comparaison Multi-Spectres (Avant / Après intervention ou inter-machines)")
@@ -1403,7 +1641,7 @@ def main() -> None:
         st.download_button(
             "📥 Télécharger le tableau synthétique (CSV)",
             data=df_actif.to_csv(index=False).encode("utf-8"),
-            file_name="synthese_diagnostic_asm400_v2.csv",
+            file_name="synthese_diagnostic_electromecanique.csv",
             mime="text/csv",
             use_container_width=True,
         )
@@ -1413,7 +1651,7 @@ def main() -> None:
             st.download_button(
                 "📄 Télécharger le Rapport Complet (PDF)",
                 data=pdf_b,
-                file_name="rapport_diagnostic_asm400_v2.pdf",
+                file_name="rapport_diagnostic_electromecanique.pdf",
                 mime="application/pdf",
                 use_container_width=True,
             )
@@ -1422,14 +1660,14 @@ def main() -> None:
             st.download_button(
                 "📄 Télécharger le Rapport Complet (HTML)",
                 data=html_s.encode("utf-8"),
-                file_name="rapport_diagnostic_asm400_v2.html",
+                file_name="rapport_diagnostic_electromecanique.html",
                 mime="text/html",
                 use_container_width=True,
             )
 
 
 @st.cache_data(show_spinner=False)
-def _analyser_fichier_cache_v23(
+def _analyser_fichier_cache_v24(
     file_bytes: bytes,
     mode_value: str,
     unite_value: str,
