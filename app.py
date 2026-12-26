@@ -166,7 +166,7 @@ def calculer_spectre(
         amplitude_v = fft_vals * (2.0 / np.sum(fenetre))
         freq = rfftfreq(n, d=dt)
         resolution_hz = 1.0 / duree_s
-        # PSD équivalente (V^2/Hz) compatible avec trapz -> variance
+        # PSD équivalente (V^2/Hz) compatible avec intégration trapézoïdale -> variance
         enbw_bins = n * np.sum(fenetre**2) / (np.sum(fenetre) ** 2)
         psd_density = (amplitude_v**2) / (2.0 * resolution_hz * enbw_bins)
     else:
@@ -211,8 +211,9 @@ def rms_bande_pct_dc(res: ResultatSpectral, f_min: float, f_max: float) -> float
     mask = (res.freq >= f_min) & (res.freq <= f_hi)
     if np.sum(mask) < 2:
         return 0.0
-    _trapz_fn = getattr(np, 'trapezoid', getattr(np, 'trapz'))
-    puissance_v2 = float(_trapz_fn(res.psd_v2_hz[mask], res.freq[mask]))
+    psd_seg = res.psd_v2_hz[mask]
+    freq_seg = res.freq[mask]
+    puissance_v2 = float(np.sum(0.5 * (psd_seg[1:] + psd_seg[:-1]) * np.diff(freq_seg)))
     rms_v = np.sqrt(max(0.0, puissance_v2))
     return float(rms_v / abs(res.dc) * 100.0)
 
