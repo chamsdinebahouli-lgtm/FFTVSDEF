@@ -1,7 +1,7 @@
 """
 app.py
 ------
-Analyseur Électrique DC & Diagnostic Spectral Électromécanique - Application Streamlit (v2.5).
+Analyseur Électrique DC & Diagnostic Spectral Électromécanique - Application Streamlit (v2.6).
 
 Principales fonctionnalités :
 1. Estimateur spectral de Welch (fenêtre fixe en secondes, Hanning, recouvrement 50 %)
@@ -296,8 +296,8 @@ def calculer_metriques_avancees(
         "Skewness": 0.0,
         "RMS Bande <1 Hz (% DC)": 0.0,
         "RMS Bande 1-10 Hz (% DC)": 0.0,
-        "RMS Bande 10-25 Hz (% DC)": 0.0,
-        "RMS Total 0.02-25 Hz (% DC)": 0.0,
+        "RMS Bande 10 Hz-coupure (% DC)": 0.0,
+        "RMS Total 0.02 Hz-coupure (% DC)": 0.0,
         "THD Harmonique 3.68 Hz (%)": 0.0,
         "Part Bruit Hors-Pic (%)": 0.0,
     }
@@ -346,8 +346,8 @@ def calculer_metriques_avancees(
         "Skewness": skw,
         "RMS Bande <1 Hz (% DC)": b_basse,
         "RMS Bande 1-10 Hz (% DC)": b_reducteur,
-        "RMS Bande 10-25 Hz (% DC)": b_moteur,
-        "RMS Total 0.02-25 Hz (% DC)": b_totale_25,
+        "RMS Bande 10 Hz-coupure (% DC)": b_moteur,
+        "RMS Total 0.02 Hz-coupure (% DC)": b_totale_25,
         "THD Harmonique 3.68 Hz (%)": thd_368,
         "Part Bruit Hors-Pic (%)": part_hors_pic,
     }
@@ -596,7 +596,7 @@ def analyser_systeme(
     for nom_composant, f_cible in freqs_cibles.items():
         # Pour les très basses fréquences dont la période dépasse la fenêtre Welch,
         # on bascule automatiquement l'extraction ponctuelle sur une FFT Hanning pleine durée.
-        if mode == ModeSpectral.WELCH and f_cible < (2.0 / duree_fenetre_welch_s):
+        if mode == ModeSpectral.WELCH and f_cible < max(0.1, 2.0 / duree_fenetre_welch_s):
             res_bf = calculer_spectre(signal_brut, dt=dt, mode=ModeSpectral.FFT_HANNING)
             amp_v = extraire_amplitude(res_bf, f_cible, ModeSpectral.FFT_HANNING, tolerance_relative)
             alerte = verifier_duree_et_resolution(res_bf, f_cible)
@@ -699,7 +699,7 @@ def generer_pdf_rapport_complet(
 
     cols_a_afficher = [
         "Système / Machine", "Durée (s)", "RMS AC (% DC)",
-        "RMS Bande <1 Hz (% DC)", "RMS Bande 1-10 Hz (% DC)", "RMS Bande 10-25 Hz (% DC)",
+        "RMS Bande <1 Hz (% DC)", "RMS Bande 1-10 Hz (% DC)", "RMS Bande 10 Hz-coupure (% DC)",
         "Niveau de défectivité",
     ]
     cols_pdf = [c for c in cols_a_afficher if c in df_res.columns]
@@ -748,7 +748,7 @@ def generer_pdf_rapport_complet(
             ["Peak-to-Peak (% DC)", f"{r.get('Peak-to-Peak (% DC)', 0):.4f} %"],
             ["RMS Bande <1 Hz (% DC)", f"{r.get('RMS Bande <1 Hz (% DC)', 0):.4f} %"],
             ["RMS Bande 1-10 Hz (% DC)", f"{r.get('RMS Bande 1-10 Hz (% DC)', 0):.4f} %"],
-            ["RMS Bande 10-25 Hz (% DC)", f"{r.get('RMS Bande 10-25 Hz (% DC)', 0):.4f} %"],
+            ["RMS Bande 10 Hz-coupure (% DC)", f"{r.get('RMS Bande 10 Hz-coupure (% DC)', 0):.4f} %"],
             ["THD Harmonique 3.68 Hz (%)", f"{r.get('THD Harmonique 3.68 Hz (%)', 0):.2f} %"],
             ["Part Bruit Hors-Pic (%)", f"{r.get('Part Bruit Hors-Pic (%)', 0):.2f} %"],
             ["Facteur de Crête", f"{r.get('Crest Factor', 0):.3f}"],
@@ -845,10 +845,10 @@ def main() -> None:
     st.write(
         "Analyse standardisée de la tension moteur DC : estimation PSD de Welch "
         "(insensible aux écarts de durée d'enregistrement), énergies par bandes fréquentielles "
-        "en `% DC` sur `[0.02 – 25 Hz]` et corrélation sans biais d'imputation."
+        "en `% DC` jusqu'à une coupure commune et corrélation sans biais d'imputation."
     )
 
-    st.sidebar.caption("✅ Version active : v2.5")
+    st.sidebar.caption("✅ Version active : v2.6")
     st.sidebar.header("⚙️ Paramètres Spectraux")
 
     mode_label = st.sidebar.radio(
@@ -870,8 +870,8 @@ def main() -> None:
         step=5.0,
         disabled=(mode_calcul != ModeSpectral.WELCH),
         help="Fixe la même résolution Δf = 1/T_fenêtre pour toutes les machines, même si un "
-        "enregistrement dure 1200 s et un autre 130 s. Les raies très lentes (< 2/T_fenêtre, "
-        "comme 0.0167 Hz) sont extraites sur la durée complète.",
+        "enregistrement dure 1200 s et un autre 130 s. Les raies très lentes (< 0.1 Hz "
+        "ou < 2/T_fenêtre) sont extraites sur la durée complète.",
     )
 
     f_max_commune = st.sidebar.number_input(
@@ -951,7 +951,7 @@ def main() -> None:
         st.info("👈 Importe le fichier Excel des signaux moteurs (et optionnellement le CSV de défectivité) dans la barre latérale.")
         return
 
-    resultats, erreurs = _analyser_fichier_cache_v25(
+    resultats, erreurs = _analyser_fichier_cache_v26(
         uploaded_file.getvalue(),
         mode_calcul.value,
         unite_temps.value,
@@ -971,6 +971,15 @@ def main() -> None:
     if not resultats:
         st.error("Aucun onglet exploitable trouvé dans le classeur Excel.")
         return
+
+    trop_lents = [r["nom"] for r in resultats if r["fs"] / 2 < f_max_commune * 0.999]
+    if trop_lents:
+        nyquist_min = min(r["fs"] / 2 for r in resultats)
+        st.warning(
+            f"⚠️ Bande non commune : la coupure ({f_max_commune:g} Hz) dépasse la fréquence de Nyquist de "
+            f"{', '.join(trop_lents)}. Leurs énergies sont tronquées et non comparables. "
+            f"Abaisse la coupure à {nyquist_min:.2f} Hz ou moins."
+        )
 
     alertes_globales = {r["nom"]: r["alertes_resolution"] for r in resultats if r["alertes_resolution"]}
     if alertes_globales:
@@ -997,8 +1006,8 @@ def main() -> None:
             "Peak-to-Peak (% DC)": round(r["Peak-to-Peak (% DC)"], 4),
             "RMS Bande <1 Hz (% DC)": round(r["RMS Bande <1 Hz (% DC)"], 4),
             "RMS Bande 1-10 Hz (% DC)": round(r["RMS Bande 1-10 Hz (% DC)"], 4),
-            "RMS Bande 10-25 Hz (% DC)": round(r["RMS Bande 10-25 Hz (% DC)"], 4),
-            "RMS Total 0.02-25 Hz (% DC)": round(r["RMS Total 0.02-25 Hz (% DC)"], 4),
+            "RMS Bande 10 Hz-coupure (% DC)": round(r["RMS Bande 10 Hz-coupure (% DC)"], 4),
+            "RMS Total 0.02 Hz-coupure (% DC)": round(r["RMS Total 0.02 Hz-coupure (% DC)"], 4),
             "THD Harmonique 3.68 Hz (%)": round(r["THD Harmonique 3.68 Hz (%)"], 2),
             "Part Bruit Hors-Pic (%)": round(r["Part Bruit Hors-Pic (%)"], 2),
             "Crest Factor": round(r["Crest Factor"], 3),
@@ -1090,10 +1099,10 @@ def main() -> None:
 
     metriques_disponibles = [
         "RMS AC (% DC)",
-        "RMS Total 0.02-25 Hz (% DC)",
+        "RMS Total 0.02 Hz-coupure (% DC)",
         "RMS Bande <1 Hz (% DC)",
         "RMS Bande 1-10 Hz (% DC)",
-        "RMS Bande 10-25 Hz (% DC)",
+        "RMS Bande 10 Hz-coupure (% DC)",
         "THD Harmonique 3.68 Hz (%)",
         "Part Bruit Hors-Pic (%)",
         "Peak-to-Peak (% DC)",
@@ -1180,7 +1189,7 @@ def main() -> None:
             cols_bandes = [
                 "RMS Bande <1 Hz (% DC)",
                 "RMS Bande 1-10 Hz (% DC)",
-                "RMS Bande 10-25 Hz (% DC)",
+                "RMS Bande 10 Hz-coupure (% DC)",
             ]
             df_bandes = pd.melt(
                 df_actif,
@@ -1190,7 +1199,7 @@ def main() -> None:
                 value_name="Énergie RMS (% DC)",
             )
             ordre_bandes = (
-                df_actif.sort_values("RMS Total 0.02-25 Hz (% DC)", ascending=asc)["Système / Machine"].tolist()
+                df_actif.sort_values("RMS Total 0.02 Hz-coupure (% DC)", ascending=asc)["Système / Machine"].tolist()
             )
             fig_bandes = px.bar(
                 df_bandes,
@@ -1199,7 +1208,7 @@ def main() -> None:
                 color="Bande Fréquentielle",
                 barmode="group",
                 category_orders={"Système / Machine": ordre_bandes},
-                title="Répartition de l'énergie RMS par bande physique (0.02 – 25 Hz)",
+                title=f"Répartition de l'énergie RMS par bande physique (0.02 – {f_max_commune:g} Hz)",
             )
             st.plotly_chart(fig_bandes, use_container_width=True)
 
@@ -1741,7 +1750,7 @@ def main() -> None:
 
 
 @st.cache_data(show_spinner=False)
-def _analyser_fichier_cache_v25(
+def _analyser_fichier_cache_v26(
     file_bytes: bytes,
     mode_value: str,
     unite_value: str,
