@@ -782,6 +782,7 @@ def main() -> None:
         "en `% DC` sur `[0.02 – 25 Hz]` et corrélation sans biais d'imputation."
     )
 
+    st.sidebar.caption("✅ Version active : v2.3")
     st.sidebar.header("⚙️ Paramètres Spectraux")
 
     mode_label = st.sidebar.radio(
@@ -884,7 +885,7 @@ def main() -> None:
         st.info("👈 Importe le fichier Excel des signaux moteurs (et optionnellement le CSV de défectivité) dans la barre latérale.")
         return
 
-    resultats, erreurs = _analyser_fichier_cache(
+    resultats, erreurs = _analyser_fichier_cache_v23(
         uploaded_file.getvalue(),
         mode_calcul.value,
         unite_temps.value,
@@ -1428,7 +1429,7 @@ def main() -> None:
 
 
 @st.cache_data(show_spinner=False)
-def _analyser_fichier_cache(
+def _analyser_fichier_cache_v23(
     file_bytes: bytes,
     mode_value: str,
     unite_value: str,
