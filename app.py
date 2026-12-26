@@ -1,15 +1,65 @@
-"""
-app.py
-------
-Analyseur Électrique DC & Diagnostic Vibratoire - Application Streamlit (fichier unique).
+Aucun élément sélectionné
 
-Le signal source est une tension moteur DC (pas un capteur de vibration) :
-les amplitudes spectrales sont normalisées par la composante continue (DC)
-du signal pour rester comparables entre machines quel que soit le gain de
-la chaîne d'acquisition. Certains indicateurs (THD, SNR) sont calculés de
-façon simplifiée et explicitement labellisés "indicatif" : ce ne sont PAS
-les définitions normées (IEC 61000 pour le THD notamment) — voir les
-docstrings de `calculer_metriques_avancees` pour le détail.
+Aller au contenu
+Utiliser Gmail avec un lecteur d'écran
+1 sur 14 276
+fftvsdef
+Boîte de réception
+
+chamsdine bahouli
+Pièces jointes
+21:39 (il y a 33 minutes)
+ 
+
+Chamsdine Bahouli
+Pièces jointes
+22:12 (il y a 0 minute)
+À moi
+
+Ce message semble être en anglais
+
+Chamsdine BAHOULI | Thermal Treatment Equipment Leader
+
+Tel.+33 4 76 92 94 60
+
+Fax+33 4 76 92 76 00 
+
+SoitecSoitec
+Parc Technologique des Fontaines - Chemin des Franques - 38190 Bernin (France)
+
+www.soitec.com | Soitec Soitec SoitecSoitecSoitecSoitec
+
+
+
+
+
+Le sam. 26 déc. 2026 à 21:39, chamsdine bahouli <chamsdine.bahouli@gmail.com> a écrit :
+
+
+ Une pièce jointe
+  •  Analysé par Gmail
+New Text Document.txt
+100 %
+"""
+app_diagnostic_asm_v2.py
+------------------------
+Analyseur Électrique DC & Diagnostic Spectral ASM400 - Version 2 corrigée (Streamlit).
+
+Principales améliorations v2 :
+1. Estimateur spectral de Welch (fenêtre fixe en secondes, Hanning, recouvrement 50 %)
+   pour éliminer le biais de durée d'enregistrement (ex. 130 s vs 1200 s) et de fréquence
+   d'échantillonnage (50 Hz vs 100 Hz).
+2. Suppression de l'imputation `.fillna(0)` sur la défectivité : les essais sans constat
+   terrain (ex. New_Door, avchgtdoor, Pedestal, chgt_mot) restent à NaN et ne faussent
+   plus les régressions Pearson / Spearman. Affichage des p-values et filtre optionnel
+   des valeurs extrêmes (> 3 IQR).
+3. Énergies RMS par bandes fréquentielles physiques en % DC (0.02-1 Hz, 1-10 Hz, 10-25 Hz),
+   bornées à 25 Hz (Nyquist commun 50 Hz / 100 Hz), et remplacement de l'ancien ratio de
+   distorsion inversé par des indicateurs physiques cohérents (RMS AC % DC, THD harmonique
+   du 2nd étage 3.68 Hz, Concentration du pic dominant).
+4. Cinématique ASM400 corrigée (ajout poulie/courroie 0.0556 Hz, distinction 2nd étage
+   3.68 Hz vs 1er étage 12.33 Hz) et tolérance fréquentielle hybride adaptée aux basses
+   fréquences.
 """
 
 from __future__ import annotations
@@ -25,15 +75,21 @@ import pandas as pd
 import plotly.express as px
 import streamlit as st
 from scipy.fft import rfft, rfftfreq
-from scipy.signal import find_peaks
-from scipy.stats import kurtosis, rankdata, skew
+from scipy.signal import find_peaks, welch
+from scipy.stats import kurtosis, pearsonr, rankdata, skew, spearmanr
 
-# Importation optionnelle de ReportLab pour les PDF professionnels
 try:
     from reportlab.lib import colors
     from reportlab.lib.pagesizes import A4
     from reportlab.lib.styles import ParagraphStyle, getSampleStyleSheet
-    from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer, Table, TableStyle, PageBreak
+    from reportlab.platypus import (
+        PageBreak,
+        Paragraph,
+        SimpleDocTemplate,
+        Spacer,
+        Table,
+        TableStyle,
+    )
     HAS_REPORTLAB = True
 except ImportError:
     HAS_REPORTLAB = False
@@ -43,19 +99,24 @@ logger = logging.getLogger(__name__)
 
 
 # =============================================================================
-# LOGIQUE MÉTIER : FFT, normalisation DC, statistiques électriques
+# LOGIQUE MÉTIER : Spectres (Welch / FFT), Normalisation % DC, Bandes d'énergie
 # =============================================================================
 
 
-class ModeFFT(str, Enum):
-    """Méthode de calcul de la FFT."""
+class ModeSpectral(str, Enum):
+    """Méthode d'estimation spectrale."""
 
-    ANCIEN = "ancien"  # Sans fenêtre, lecture au point fréquentiel le plus proche
-    NOUVEAU = "nouveau"  # Fenêtre de Hanning, recherche du pic local ±3 %
+    WELCH = "welch"          # Recommandé : PSD moyennée par fenêtres fixes (indépendant de N)
+    FFT_HANNING = "hanning"  # FFT globale avec fenêtre de Hanning
+    FFT_BRUTE = "brute"      # Ancien mode : FFT sans fenêtre, lecture au bin le plus proche
 
     @classmethod
-    def from_label_ui(cls, label: str) -> "ModeFFT":
-        return cls.ANCIEN if label.startswith("Ancien") else cls.NOUVEAU
+    def from_label_ui(cls, label: str) -> "ModeSpectral":
+        if label.startswith("Welch"):
+            return cls.WELCH
+        if label.startswith("FFT Hanning"):
+            return cls.FFT_HANNING
+        return cls.FFT_BRUTE
 
 
 class UniteTemps(str, Enum):
@@ -66,15 +127,18 @@ class UniteTemps(str, Enum):
 
 
 @dataclass(frozen=True)
-class ResultatFFT:
-    """Résultat d'un calcul FFT sur un signal."""
+class ResultatSpectral:
+    """Résultat d'un calcul spectral sur un signal temporel."""
 
     freq: np.ndarray
-    amplitude: np.ndarray
+    amplitude_v: np.ndarray      # Amplitude crête équivalente en Volts
+    psd_v2_hz: np.ndarray        # Densité spectrale de puissance en V^2/Hz (pour intégration par bande)
     dt: float
+    fs: float
+    duree_s: float
     resolution_hz: float
     n_points: int
-    dc: float  # composante continue (valeur moyenne) du signal brut, avant centrage
+    dc: float
 
 
 class DonneesInsuffisantesError(ValueError):
@@ -86,8 +150,9 @@ class OngletInvalideError(ValueError):
 
 
 def detecter_dt(temps: np.ndarray, unite: UniteTemps = UniteTemps.MILLISECONDES) -> float:
-    """Détecte le pas d'échantillonnage (dt) en secondes à partir d'une colonne temps."""
-    diffs = np.diff(temps.astype(float))
+    """Détecte le pas d'échantillonnage médian (dt) en secondes."""
+    t_clean = temps[~np.isnan(temps)].astype(float)
+    diffs = np.diff(t_clean)
     diffs_pos = diffs[diffs > 0]
     if len(diffs_pos) == 0:
         raise DonneesInsuffisantesError(
@@ -98,135 +163,267 @@ def detecter_dt(temps: np.ndarray, unite: UniteTemps = UniteTemps.MILLISECONDES)
     return float(np.median(diffs_pos) / facteur)
 
 
-def calculer_fft(signal: np.ndarray, dt: float, mode: ModeFFT) -> ResultatFFT:
-    """Calcule le spectre d'amplitude (FFT) d'un signal temporel."""
+def calculer_spectre(
+    signal: np.ndarray,
+    dt: float,
+    mode: ModeSpectral,
+    duree_fenetre_welch_s: float = 40.0,
+) -> ResultatSpectral:
+    """
+    Calcule le spectre d'amplitude crête (V) et la PSD (V^2/Hz) du signal centré.
+    En mode WELCH, utilise des segments de durée fixe `duree_fenetre_welch_s`
+    (ou la durée totale si le signal est plus court) avec recouvrement de 50 %.
+    """
     x = np.asarray(signal, dtype=float)
     x = x[~np.isnan(x)]
     n = len(x)
 
-    if n < 2:
-        raise DonneesInsuffisantesError(f"Signal trop court pour un calcul FFT (n={n} points valides).")
+    if n < 16:
+        raise DonneesInsuffisantesError(f"Signal trop court pour une analyse spectrale (n={n} points).")
     if dt <= 0:
         raise DonneesInsuffisantesError(f"Pas d'échantillonnage invalide (dt={dt}).")
 
+    fs = 1.0 / dt
+    duree_s = n * dt
     dc = float(np.mean(x))
     x_centre = x - dc
 
-    if mode == ModeFFT.ANCIEN:
-        amplitude = np.abs(rfft(x_centre)) * (2.0 / n)
-    else:
+    if mode == ModeSpectral.WELCH:
+        nperseg = min(n, max(16, int(round(duree_fenetre_welch_s * fs))))
+        noverlap = nperseg // 2
+        # scaling="spectrum" fournit la puissance crête/2 (V_rms^2 par bin) pour les raies pures
+        freq, spec_power = welch(
+            x_centre, fs=fs, window="hann", nperseg=nperseg, noverlap=noverlap, scaling="spectrum"
+        )
+        _, psd_density = welch(
+            x_centre, fs=fs, window="hann", nperseg=nperseg, noverlap=noverlap, scaling="density"
+        )
+        amplitude_v = np.sqrt(np.maximum(0.0, spec_power) * 2.0)
+        # Correction du bin DC (0 Hz) et Nyquist si présent
+        amplitude_v[0] = np.sqrt(max(0.0, spec_power[0]))
+        resolution_hz = fs / nperseg
+    elif mode == ModeSpectral.FFT_HANNING:
         fenetre = np.hanning(n)
-        amplitude = np.abs(rfft(x_centre * fenetre)) * (2.0 / np.sum(fenetre))
+        fft_vals = np.abs(rfft(x_centre * fenetre))
+        amplitude_v = fft_vals * (2.0 / np.sum(fenetre))
+        freq = rfftfreq(n, d=dt)
+        resolution_hz = 1.0 / duree_s
+        # PSD équivalente (V^2/Hz) compatible avec trapz -> variance
+        enbw_bins = n * np.sum(fenetre**2) / (np.sum(fenetre) ** 2)
+        psd_density = (amplitude_v**2) / (2.0 * resolution_hz * enbw_bins)
+    else:
+        fft_vals = np.abs(rfft(x_centre))
+        amplitude_v = fft_vals * (2.0 / n)
+        freq = rfftfreq(n, d=dt)
+        resolution_hz = 1.0 / duree_s
+        psd_density = (amplitude_v**2) / (2.0 * resolution_hz)
 
-    freq = rfftfreq(n, d=dt)
-    resolution_hz = 1.0 / (n * dt)
-
-    return ResultatFFT(
-        freq=freq, amplitude=amplitude, dt=dt, resolution_hz=resolution_hz, n_points=n, dc=dc
+    return ResultatSpectral(
+        freq=freq,
+        amplitude_v=amplitude_v,
+        psd_v2_hz=psd_density,
+        dt=dt,
+        fs=fs,
+        duree_s=duree_s,
+        resolution_hz=resolution_hz,
+        n_points=n,
+        dc=dc,
     )
 
 
-def amplitude_relative_pct(amplitude: float, resultat: ResultatFFT) -> float:
-    """
-    Exprime une amplitude en pourcentage de la composante DC du signal
-    (taux de modulation), pour rendre les mesures comparables entre systèmes
-    indépendamment du gain de la chaîne d'acquisition.
-
-    Retourne 0.0 si la composante DC est nulle ou quasi nulle (évite une
-    division par zéro / valeur aberrante).
-    """
-    if abs(resultat.dc) < 1e-9:
+def amplitude_relative_pct(amplitude_v: float, dc: float) -> float:
+    """Exprime une amplitude en % de la composante continue (DC)."""
+    if abs(dc) < 1e-9:
         return 0.0
-    return float(amplitude / abs(resultat.dc) * 100.0)
+    return float(amplitude_v / abs(dc) * 100.0)
 
 
-def calculer_metriques_avancees(signal: np.ndarray, resultat_fft: ResultatFFT) -> dict[str, float]:
+def rms_bande_pct_dc(res: ResultatSpectral, f_min: float, f_max: float) -> float:
     """
-    Calcule les indicateurs statistiques et électriques globaux du signal.
+    Intègre la densité spectrale de puissance (PSD) entre `f_min` et `f_max`
+    et retourne la valeur RMS correspondante exprimée en % de la tension DC.
+    Indépendant de la durée d'acquisition et de la fréquence d'échantillonnage
+    tant que f_max <= f_Nyquist.
+    """
+    if abs(res.dc) < 1e-9:
+        return 0.0
+    f_hi = min(f_max, float(res.freq[-1]))
+    if f_hi <= f_min:
+        return 0.0
+    mask = (res.freq >= f_min) & (res.freq <= f_hi)
+    if np.sum(mask) < 2:
+        return 0.0
+    _trapz_fn = getattr(np, 'trapezoid', getattr(np, 'trapz'))
+    puissance_v2 = float(_trapz_fn(res.psd_v2_hz[mask], res.freq[mask]))
+    rms_v = np.sqrt(max(0.0, puissance_v2))
+    return float(rms_v / abs(res.dc) * 100.0)
 
-    ATTENTION - "Distorsion Spectrale" et "Ratio Pic/Bruit" :
-    Ces deux indicateurs sont calculés de façon simplifiée à partir du
-    spectre complet (pic maximum vs médiane / reste de l'énergie), PAS selon
-    les définitions normées habituelles (le THD au sens IEC 61000 se calcule
-    à partir de l'énergie des harmoniques de la fondamentale uniquement, et
-    le SNR nécessite une séparation signal/bruit fiable). Ils sont donc
-    explicitement suffixés "(indicatif)" et ne doivent pas être comparés à
-    des seuils issus de fiches techniques utilisant les vraies définitions.
 
-    Kurtosis et Skewness sont des moments statistiques centrés (invariants à
-    l'offset DC par construction), donc valides même calculés sur le signal
-    brut. Le Kurtosis est un indicateur reconnu en analyse vibratoire pour
-    détecter des chocs/impacts (défauts de roulement typiquement) — sa
-    valeur de référence usuelle (~3 pour un signal proche gaussien) reste
-    indicative ici puisque le signal est une tension moteur, pas une
-    vibration mécanique directe.
+def extraire_amplitude(
+    resultat: ResultatSpectral,
+    freq_cible: float,
+    mode: ModeSpectral,
+    tolerance_relative: float = 0.03,
+) -> float:
+    """
+    Extrait l'amplitude à une fréquence cible avec une fenêtre hybride :
+    max(tolerance_relative * freq_cible, 1.5 * resolution_hz), ce qui évite
+    de manquer les raies très basses fréquences (0.0167 Hz, 0.0556 Hz).
+    """
+    freq, amp = resultat.freq, resultat.amplitude_v
+
+    if mode == ModeSpectral.FFT_BRUTE:
+        idx = int(np.argmin(np.abs(freq - freq_cible)))
+        return float(amp[idx])
+
+    demi_largeur = max(freq_cible * tolerance_relative, 1.5 * resultat.resolution_hz)
+    f_min = max(resultat.resolution_hz * 0.5, freq_cible - demi_largeur)
+    f_max = freq_cible + demi_largeur
+    mask = (freq >= f_min) & (freq <= f_max)
+
+    if np.any(mask):
+        return float(np.max(amp[mask]))
+
+    idx = int(np.argmin(np.abs(freq - freq_cible)))
+    return float(amp[idx])
+
+
+def calculer_thd_harmonique(
+    resultat: ResultatSpectral,
+    f_fondamentale: float = 3.68,
+    n_harmoniques: int = 5,
+    f_max_nyquist: float = 25.0,
+) -> float:
+    """
+    Calcule le vrai Taux de Distorsion Harmonique (THD au sens IEC) d'une
+    fréquence mécanique fondamentale (par défaut 3.68 Hz, 2nd étage réducteur) :
+    sqrt(sum_{k=2..K} A(k*f0)^2) / A(f0) * 100, borné à f_max_nyquist.
+    """
+    a_fond = extraire_amplitude(resultat, f_fondamentale, ModeSpectral.WELCH, tolerance_relative=0.025)
+    if a_fond < 1e-9:
+        return 0.0
+
+    somme_carres_harm = 0.0
+    for k in range(2, n_harmoniques + 1):
+        fk = k * f_fondamentale
+        if fk > min(f_max_nyquist, float(resultat.freq[-1])):
+            break
+        ak = extraire_amplitude(resultat, fk, ModeSpectral.WELCH, tolerance_relative=0.02)
+        somme_carres_harm += ak**2
+
+    return float(np.sqrt(somme_carres_harm) / a_fond * 100.0)
+
+
+def calculer_metriques_avancees(
+    signal: np.ndarray,
+    res: ResultatSpectral,
+    f_max_commune: float = 25.0,
+) -> dict[str, float]:
+    """
+    Calcule les indicateurs temporels et spectraux normalisés (% DC) et bornés
+    à une bande passante commune (`f_max_commune`, par défaut 25 Hz) afin que
+    les enregistrements à 50 Hz (dt=20 ms) et 100 Hz (dt=10 ms) soient comparés
+    sur exactement le même domaine fréquentiel.
     """
     x = np.asarray(signal, dtype=float)
     x = x[~np.isnan(x)]
     n = len(x)
 
-    metriques_par_defaut = {
+    defaut = {
         "Offset DC (V)": 0.0,
-        "RMS Total (V)": 0.0,
+        "RMS AC (% DC)": 0.0,
         "RMS AC (V)": 0.0,
-        "Peak (V)": 0.0,
-        "Peak-to-Peak (V)": 0.0,
+        "Peak-to-Peak (% DC)": 0.0,
         "Crest Factor": 1.0,
         "Kurtosis": 3.0,
         "Skewness": 0.0,
-        "Distorsion Spectrale (%) - indicatif": 0.0,
-        "Ratio Pic/Bruit (dB) - indicatif": 0.0,
+        "RMS Bande <1 Hz (% DC)": 0.0,
+        "RMS Bande 1-10 Hz (% DC)": 0.0,
+        "RMS Bande 10-25 Hz (% DC)": 0.0,
+        "RMS Total 0.02-25 Hz (% DC)": 0.0,
+        "THD Harmonique 3.68 Hz (%)": 0.0,
+        "Part Bruit Hors-Pic (%)": 0.0,
+    }
+    if n == 0 or abs(res.dc) < 1e-9:
+        return defaut
+
+    dc_val = res.dc
+    x_ac = x - dc_val
+    rms_ac_v = float(np.sqrt(np.mean(x_ac**2)))
+    rms_ac_pct = float(rms_ac_v / abs(dc_val) * 100.0)
+
+    peak_v = float(np.max(np.abs(x_ac)))
+    p2p_v = float(np.max(x) - np.min(x))
+    p2p_pct = float(p2p_v / abs(dc_val) * 100.0)
+    crest_factor = float(peak_v / rms_ac_v) if rms_ac_v > 1e-9 else 1.0
+
+    kurt = float(kurtosis(x_ac, fisher=False, bias=False)) if n > 3 else 3.0
+    skw = float(skew(x_ac, bias=False)) if n > 2 else 0.0
+
+    # Énergies RMS par bandes physiques (en % DC) sur [0.02, f_max_commune]
+    b_basse = rms_bande_pct_dc(res, 0.02, 1.0)
+    b_reducteur = rms_bande_pct_dc(res, 1.0, 10.0)
+    b_moteur = rms_bande_pct_dc(res, 10.0, f_max_commune)
+    b_totale_25 = rms_bande_pct_dc(res, 0.02, f_max_commune)
+
+    # Part d'énergie hors du pic dominant dans [0.05, f_max_commune] (bornée 0-100 %)
+    mask_25 = (res.freq >= 0.05) & (res.freq <= min(f_max_commune, float(res.freq[-1])))
+    if np.any(mask_25) and b_totale_25 > 1e-9:
+        pic_max_v = float(np.max(res.amplitude_v[mask_25]))
+        rms_pic_max_pct = (pic_max_v / np.sqrt(2.0)) / abs(dc_val) * 100.0
+        ratio_pic = min(1.0, (rms_pic_max_pct**2) / (b_totale_25**2))
+        part_hors_pic = float((1.0 - ratio_pic) * 100.0)
+    else:
+        part_hors_pic = 0.0
+
+    thd_368 = calculer_thd_harmonique(res, f_fondamentale=3.68, n_harmoniques=5, f_max_nyquist=f_max_commune)
+
+    return {
+        "Offset DC (V)": dc_val,
+        "RMS AC (% DC)": rms_ac_pct,
+        "RMS AC (V)": rms_ac_v,
+        "Peak-to-Peak (% DC)": p2p_pct,
+        "Crest Factor": crest_factor,
+        "Kurtosis": kurt,
+        "Skewness": skw,
+        "RMS Bande <1 Hz (% DC)": b_basse,
+        "RMS Bande 1-10 Hz (% DC)": b_reducteur,
+        "RMS Bande 10-25 Hz (% DC)": b_moteur,
+        "RMS Total 0.02-25 Hz (% DC)": b_totale_25,
+        "THD Harmonique 3.68 Hz (%)": thd_368,
+        "Part Bruit Hors-Pic (%)": part_hors_pic,
     }
 
-    if n == 0:
-        return metriques_par_defaut
 
-    try:
-        dc_val = resultat_fft.dc
-        rms_total = float(np.sqrt(np.mean(x**2)))
+def verifier_duree_et_resolution(
+    res: ResultatSpectral, freq_cible: float, nb_periodes_min: float = 5.0
+) -> str | None:
+    """
+    Vérifie que l'enregistrement couvre au moins `nb_periodes_min` périodes
+    du phénomène cible et que la résolution spectrale permet de l'isoler.
+    """
+    if freq_cible <= 0:
+        return None
+    periode_s = 1.0 / freq_cible
+    if res.duree_s < nb_periodes_min * periode_s:
+        return f"durée {res.duree_s:.0f}s < {nb_periodes_min:.0f} périodes ({nb_periodes_min * periode_s:.0f}s)"
+    if res.resolution_hz > 0.5 * freq_cible:
+        return f"résolution Δf={res.resolution_hz:.4f} Hz trop large pour {freq_cible:.4f} Hz"
+    return None
 
-        x_ac = x - dc_val
-        rms_ac = float(np.sqrt(np.mean(x_ac**2)))
 
-        peak_val = float(np.max(np.abs(x_ac)))
-        min_val, max_val = float(np.min(x)), float(np.max(x))
-        peak_to_peak = max_val - min_val
-
-        crest_factor = float(peak_val / rms_ac) if rms_ac > 1e-9 else 1.0
-
-        kurt = float(kurtosis(x, fisher=False, bias=False)) if n > 3 else 3.0
-        skw = float(skew(x, bias=False)) if n > 2 else 0.0
-
-        freq, amp = resultat_fft.freq, resultat_fft.amplitude
-        energie_totale_spec = float(np.sum(amp**2))
-
-        if energie_totale_spec > 1e-9 and len(amp) > 0:
-            bruit_estime = float(np.median(amp))
-            signal_utile_estime = float(np.max(amp))
-            snr = float(20 * np.log10(signal_utile_estime / bruit_estime)) if bruit_estime > 1e-9 else 0.0
-            thd = float(
-                (np.sqrt(max(0, energie_totale_spec - signal_utile_estime**2)) / (signal_utile_estime + 1e-9))
-                * 100.0
-            )
-        else:
-            snr = 0.0
-            thd = 0.0
-
-        return {
-            "Offset DC (V)": dc_val,
-            "RMS Total (V)": rms_total,
-            "RMS AC (V)": rms_ac,
-            "Peak (V)": peak_val,
-            "Peak-to-Peak (V)": peak_to_peak,
-            "Crest Factor": crest_factor,
-            "Kurtosis": kurt,
-            "Skewness": skw,
-            "Distorsion Spectrale (%) - indicatif": thd,
-            "Ratio Pic/Bruit (dB) - indicatif": snr,
-        }
-    except Exception as e:
-        logger.error(f"Erreur lors du calcul des métriques avancées : {e}")
-        return metriques_par_defaut
+def identifier_frequence_cible_proche(
+    freq_detectee: float, freqs_cibles: dict[str, float], tolerance_relative: float = 0.05
+) -> tuple[str | None, float | None]:
+    """Rapproche une fréquence détectée d'une fréquence cinématique connue."""
+    meilleur_nom, meilleur_ecart = None, None
+    for nom, f_cible in freqs_cibles.items():
+        if f_cible <= 0:
+            continue
+        ecart_relatif = abs(freq_detectee - f_cible) / f_cible
+        if ecart_relatif <= tolerance_relative and (meilleur_ecart is None or ecart_relatif < meilleur_ecart):
+            meilleur_nom, meilleur_ecart = nom, ecart_relatif
+    return meilleur_nom, meilleur_ecart
 
 
 def calculer_spectre_correlation(
@@ -236,42 +433,7 @@ def calculer_spectre_correlation(
     freq_max: float,
     n_points: int,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """
-    Calcule un "spectre de corrélation" : pour une grille fine de fréquences,
-    corrèle (Pearson et Spearman) l'amplitude spectrale interpolée de chaque
-    machine à cette fréquence avec son niveau de défectivité déclaré.
-
-    Chaque machine ayant potentiellement un dt et un nombre de points
-    différents, sa FFT vit sur sa propre grille fréquentielle. On interpole
-    donc chaque spectre individuel sur une grille commune (np.interp) avant
-    de corréler colonne par colonne à travers les machines. C'est une
-    interpolation linéaire simple : elle ne "invente" pas de résolution
-    fréquentielle supplémentaire, elle sert uniquement à comparer les
-    machines à une fréquence commune.
-
-    ATTENTION - risque de comparaisons multiples : corréler un grand nombre
-    de fréquences candidates augmente mécaniquement la probabilité de
-    trouver une corrélation élevée par pur hasard, même sans lien réel avec
-    la mécanique. Les pics de ce spectre de corrélation sont des PISTES à
-    vérifier (cohérence avec la cinématique connue, robustesse Pearson vs
-    Spearman, stabilité si on ajoute des machines), pas des fréquences
-    cinématiques confirmées.
-
-    Args:
-        spectres: liste de tuples (freq, amplitude) par machine, dans le
-            MÊME ORDRE que `defectivite`.
-        defectivite: vecteur des niveaux de défectivité, aligné avec
-            `spectres`.
-        freq_min, freq_max: bornes de la grille commune. `freq_max` doit
-            rester inférieur ou égal à la fréquence de Nyquist de la machine
-            la plus limitante, sous peine d'extrapolation trompeuse
-            (np.interp prolonge en plateau au-delà des bornes du spectre
-            source).
-        n_points: nombre de points de la grille (résolution de l'analyse).
-
-    Returns:
-        (freq_grid, pearson_arr, spearman_arr)
-    """
+    """Calcule Pearson et Spearman sur une grille fréquentielle commune."""
     freq_grid = np.linspace(freq_min, freq_max, n_points)
     n_machines = len(spectres)
     matrice_amp = np.zeros((n_machines, n_points))
@@ -285,11 +447,9 @@ def calculer_spectre_correlation(
         numerateur = (x_centre * y_centre[:, None]).sum(axis=0)
         denominateur = np.sqrt((x_centre**2).sum(axis=0)) * np.sqrt((y_centre**2).sum())
         with np.errstate(divide="ignore", invalid="ignore"):
-            r = np.where(denominateur > 1e-12, numerateur / denominateur, 0.0)
-        return r
+            return np.where(denominateur > 1e-12, numerateur / denominateur, 0.0)
 
     pearson_arr = _pearson_par_colonne(matrice_amp, defectivite)
-
     rangs_amp = np.apply_along_axis(rankdata, 0, matrice_amp)
     rangs_defect = rankdata(defectivite)
     spearman_arr = _pearson_par_colonne(rangs_amp, rangs_defect)
@@ -305,31 +465,9 @@ def pic_local_present(
     facteur_proeminence: float = 3.0,
     largeur_fenetre_hz: float | None = None,
 ) -> bool:
-    """
-    Vérifie si le spectre BRUT d'une machine présente un pic local net à
-    proximité de f_cible — par opposition à une simple valeur interpolée
-    plus élevée que la moyenne, qui peut n'être qu'une variation de bruit de
-    fond sans vrai pic spectral.
-
-    Méthode : on estime le "bruit local" (médiane de l'amplitude) sur une
-    fenêtre large autour de f_cible, puis on vérifie que le maximum
-    d'amplitude dans une fenêtre étroite (± tolerance_hz) dépasse ce bruit
-    local d'un facteur donné (facteur_proeminence). C'est volontairement
-    simple (pas une détection de pic normée) : le but est de filtrer les
-    candidats "portés uniquement par du bruit corrélé", pas de remplacer
-    l'onglet de détection de pics par machine.
-
-    Args:
-        freq_m, amp_m: spectre BRUT (non interpolé) d'une machine.
-        f_cible: fréquence candidate à vérifier.
-        tolerance_hz: demi-largeur de la fenêtre où chercher le pic.
-        facteur_proeminence: multiplicateur du bruit local que le pic doit
-            dépasser pour être considéré comme "net".
-        largeur_fenetre_hz: demi-largeur de la fenêtre d'estimation du bruit
-            de fond. Par défaut, 4x la tolérance de recherche du pic.
-    """
+    """Vérifie la présence d'un vrai pic émergeant du bruit de fond local."""
     if largeur_fenetre_hz is None:
-        largeur_fenetre_hz = tolerance_hz * 4
+        largeur_fenetre_hz = max(tolerance_hz * 5, 0.25)
 
     mask_fenetre = (freq_m >= f_cible - largeur_fenetre_hz) & (freq_m <= f_cible + largeur_fenetre_hz)
     if not np.any(mask_fenetre):
@@ -345,10 +483,7 @@ def pic_local_present(
     amp_proche_max = float(np.max(amp_fenetre[mask_proche]))
 
     if bruit_local < 1e-12:
-        # Pas de bruit de fond mesurable sur la fenêtre : on retombe sur un
-        # simple test de présence d'amplitude non nulle.
         return amp_proche_max > 1e-9
-
     return amp_proche_max >= facteur_proeminence * bruit_local
 
 
@@ -358,13 +493,7 @@ def proportion_machines_avec_pic(
     tolerance_hz: float,
     facteur_proeminence: float = 3.0,
 ) -> float:
-    """
-    Pourcentage de machines (parmi `spectres`) présentant un pic local net à
-    f_cible dans leur spectre BRUT. Sert à distinguer une fréquence
-    corrélée à la défectivité parce qu'un vrai phénomène spectral s'y
-    produit sur la majorité du parc, d'une fréquence corrélée uniquement
-    par un artefact de bruit ou par une seule machine atypique.
-    """
+    """Pourcentage de machines ayant un pic physique net autour de f_cible."""
     if not spectres:
         return 0.0
     presences = [
@@ -374,78 +503,53 @@ def proportion_machines_avec_pic(
     return float(np.mean(presences)) * 100.0
 
 
-def extraire_amplitude(
-    resultat: ResultatFFT,
-    freq_cible: float,
-    mode: ModeFFT,
-    tolerance_relative: float = 0.03,
-) -> float:
-    """Extrait l'amplitude à une fréquence cible donnée."""
-    freq, amp = resultat.freq, resultat.amplitude
-
-    if mode == ModeFFT.ANCIEN:
-        idx = int(np.argmin(np.abs(freq - freq_cible)))
-        return float(amp[idx])
-
-    f_min = freq_cible * (1 - tolerance_relative)
-    f_max = freq_cible * (1 + tolerance_relative)
-    mask = (freq >= f_min) & (freq <= f_max)
-
-    if np.any(mask):
-        return float(np.max(amp[mask]))
-
-    idx = int(np.argmin(np.abs(freq - freq_cible)))
-    return float(amp[idx])
-
-
-def resolution_suffisante(
-    resultat: ResultatFFT, freq_cible: float, tolerance_relative: float = 0.03
-) -> bool:
-    """Vérifie que la résolution fréquentielle permet de distinguer une fréquence cible."""
-    largeur_fenetre = 2 * freq_cible * tolerance_relative
-    return largeur_fenetre >= 2 * resultat.resolution_hz
-
-
-def identifier_frequence_cible_proche(
-    freq_detectee: float, freqs_cibles: dict[str, float], tolerance_relative: float = 0.05
-) -> tuple[str | None, float | None]:
+def lire_onglet(xls: pd.ExcelFile, nom_onglet: str) -> pd.DataFrame:
     """
-    Rapproche une fréquence détectée automatiquement d'une fréquence cible
-    connue (Porte, Réducteur, Moteur...), si elle est suffisamment proche.
-
-    Contrairement à un nommage codé en dur par plage de fréquence, cette
-    fonction s'appuie sur les fréquences cinématiques réelles du système
-    (déjà définies dans FREQS_CIBLES), donc reste cohérente avec le reste
-    de l'application.
-
-    Returns:
-        (nom_composant, écart_relatif) si une correspondance est trouvée
-        dans la tolérance, sinon (None, None).
+    Lit un onglet Excel et nettoie les noms de colonnes (gère les en-têtes
+    vides ou constitués d'espaces comme sur l'onglet A32A).
     """
-    meilleur_nom, meilleur_ecart = None, None
-    for nom, f_cible in freqs_cibles.items():
-        if f_cible <= 0:
-            continue
-        ecart_relatif = abs(freq_detectee - f_cible) / f_cible
-        if ecart_relatif <= tolerance_relative and (meilleur_ecart is None or ecart_relatif < meilleur_ecart):
-            meilleur_nom, meilleur_ecart = nom, ecart_relatif
-    return meilleur_nom, meilleur_ecart
+    df = pd.read_excel(xls, sheet_name=nom_onglet)
+    nouvelles_cols = []
+    for idx, col in enumerate(df.columns):
+        nom_propre = str(col).strip()
+        if not nom_propre or nom_propre.startswith("Unnamed"):
+            nom_propre = "temps_ms" if idx == 0 else f"signal_{idx}"
+        nouvelles_cols.append(nom_propre)
+    df.columns = nouvelles_cols
+
+    if len(df.columns) < 2:
+        raise OngletInvalideError(f"L'onglet '{nom_onglet}' contient moins de 2 colonnes exploitables.")
+
+    col_temps, col_sig = df.columns[0], df.columns[1]
+    if not pd.api.types.is_numeric_dtype(df[col_temps]):
+        raise OngletInvalideError(
+            f"L'onglet '{nom_onglet}' : la colonne temps ('{col_temps}') n'est pas numérique."
+        )
+    if not pd.api.types.is_numeric_dtype(df[col_sig]):
+        raise OngletInvalideError(
+            f"L'onglet '{nom_onglet}' : la colonne signal ('{col_sig}') n'est pas numérique."
+        )
+    return df
 
 
 def analyser_systeme(
     df: pd.DataFrame,
     col_temps: str,
     col_signal: str,
-    mode: ModeFFT,
+    mode: ModeSpectral,
     freqs_cibles: dict[str, float],
     unite_temps: UniteTemps = UniteTemps.MILLISECONDES,
+    duree_fenetre_welch_s: float = 40.0,
+    f_max_commune: float = 25.0,
 ) -> dict:
-    """Pipeline complet pour un système (un onglet Excel)."""
+    """Pipeline complet d'analyse pour un onglet machine."""
     dt = detecter_dt(df[col_temps].values, unite=unite_temps)
     signal_brut = df[col_signal].values
 
-    resultat_fft = calculer_fft(signal_brut, dt=dt, mode=mode)
-    metriques = calculer_metriques_avancees(signal_brut, resultat_fft)
+    res_spec = calculer_spectre(
+        signal_brut, dt=dt, mode=mode, duree_fenetre_welch_s=duree_fenetre_welch_s
+    )
+    metriques = calculer_metriques_avancees(signal_brut, res_spec, f_max_commune=f_max_commune)
 
     amplitudes_v: dict[str, float] = {}
     amplitudes_pct_dc: dict[str, float] = {}
@@ -453,56 +557,43 @@ def analyser_systeme(
     tolerance_relative = 0.03
 
     for nom_composant, f_cible in freqs_cibles.items():
-        amp = extraire_amplitude(resultat_fft, f_cible, mode, tolerance_relative)
-        amplitudes_v[nom_composant] = amp
-        amplitudes_pct_dc[nom_composant] = amplitude_relative_pct(amp, resultat_fft)
-        if mode == ModeFFT.NOUVEAU and not resolution_suffisante(resultat_fft, f_cible, tolerance_relative):
-            alertes_resolution.append(nom_composant)
+        # Pour les très basses fréquences dont la période dépasse la fenêtre Welch,
+        # on bascule automatiquement l'extraction ponctuelle sur une FFT Hanning pleine durée.
+        if mode == ModeSpectral.WELCH and f_cible < (2.0 / duree_fenetre_welch_s):
+            res_bf = calculer_spectre(signal_brut, dt=dt, mode=ModeSpectral.FFT_HANNING)
+            amp_v = extraire_amplitude(res_bf, f_cible, ModeSpectral.FFT_HANNING, tolerance_relative)
+            alerte = verifier_duree_et_resolution(res_bf, f_cible)
+        else:
+            amp_v = extraire_amplitude(res_spec, f_cible, mode, tolerance_relative)
+            alerte = verifier_duree_et_resolution(res_spec, f_cible)
+
+        amplitudes_v[nom_composant] = amp_v
+        amplitudes_pct_dc[nom_composant] = amplitude_relative_pct(amp_v, res_spec.dc)
+        if alerte:
+            alertes_resolution.append(f"{nom_composant} ({alerte})")
 
     return {
         **metriques,
+        "Fréq. Échantillonnage (Hz)": round(res_spec.fs, 1),
+        "Durée (s)": round(res_spec.duree_s, 1),
         "cibles_v": amplitudes_v,
         "cibles_pct_dc": amplitudes_pct_dc,
-        # Somme des amplitudes des composantes cibles. Additionne des
-        # fréquences correspondant à des mécanismes de défaut différents,
-        # donc pas un indicateur de santé mécanique validé scientifiquement.
-        # Conservée à la demande explicite de l'utilisateur pour son suivi
-        # personnel (tendance globale au fil des imports) : NE PAS
-        # interpréter comme un diagnostic, chaque composant individuel reste
-        # la référence pour un diagnostic mécanique.
-        "Somme des amplitudes (indicatif)": float(sum(amplitudes_pct_dc.values())),
-        "dc": resultat_fft.dc,
-        "dt": resultat_fft.dt,
-        "resolution_hz": resultat_fft.resolution_hz,
-        "n_points": resultat_fft.n_points,
+        "Somme des cibles (indicatif)": float(sum(amplitudes_pct_dc.values())),
+        "dc": res_spec.dc,
+        "dt": res_spec.dt,
+        "fs": res_spec.fs,
+        "duree_s": res_spec.duree_s,
+        "resolution_hz": res_spec.resolution_hz,
+        "n_points": res_spec.n_points,
         "alertes_resolution": alertes_resolution,
-        # Spectre complet conservé pour la détection automatique de pics
-        # (onglet dédié) : évite de refaire un import/calcul FFT séparé.
-        "spectre_freq": resultat_fft.freq,
-        "spectre_amplitude_v": resultat_fft.amplitude,
+        "spectre_freq": res_spec.freq,
+        "spectre_amplitude_v": res_spec.amplitude_v,
         "spectre_amplitude_pct_dc": (
-            resultat_fft.amplitude / abs(resultat_fft.dc) * 100.0
-            if abs(resultat_fft.dc) > 1e-9
-            else np.zeros_like(resultat_fft.amplitude)
+            res_spec.amplitude_v / abs(res_spec.dc) * 100.0
+            if abs(res_spec.dc) > 1e-9
+            else np.zeros_like(res_spec.amplitude_v)
         ),
     }
-
-
-def lire_onglet(xls: pd.ExcelFile, nom_onglet: str) -> pd.DataFrame:
-    """Lit un onglet et vérifie qu'il contient au moins deux colonnes exploitables."""
-    df = pd.read_excel(xls, sheet_name=nom_onglet)
-    df.columns = [str(c).strip() for c in df.columns]
-
-    if len(df.columns) < 2:
-        raise OngletInvalideError(f"L'onglet '{nom_onglet}' contient moins de 2 colonnes exploitables.")
-
-    col_temps = df.columns[0]
-    if not pd.api.types.is_numeric_dtype(df[col_temps]):
-        raise OngletInvalideError(
-            f"L'onglet '{nom_onglet}' : la première colonne ('{col_temps}') n'est pas numérique."
-        )
-
-    return df
 
 
 # =============================================================================
@@ -513,70 +604,79 @@ def lire_onglet(xls: pd.ExcelFile, nom_onglet: str) -> pd.DataFrame:
 def generer_pdf_rapport_complet(
     df_res: pd.DataFrame, resultats_bruts: list[dict], metrique_maitresse: str, unite_amplitude: str
 ) -> bytes:
-    """Génère un rapport PDF global et détaillé pour tout le parc."""
+    """Génère un rapport PDF multi-machines avec ReportLab."""
     if not HAS_REPORTLAB:
         raise RuntimeError("ReportLab non disponible.")
 
     buffer = io.BytesIO()
-    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=30, leftMargin=30, topMargin=30, bottomMargin=30)
+    doc = SimpleDocTemplate(buffer, pagesize=A4, rightMargin=25, leftMargin=25, topMargin=25, bottomMargin=25)
     elements = []
 
     styles = getSampleStyleSheet()
     title_style = ParagraphStyle(
-        "TitleStyle", parent=styles["Heading1"], fontSize=18,
-        textColor=colors.HexColor("#1E3A8A"), spaceAfter=12, alignment=1,
+        "TitleStyle", parent=styles["Heading1"], fontSize=16,
+        textColor=colors.HexColor("#1E3A8A"), spaceAfter=10, alignment=1,
     )
     subtitle_style = ParagraphStyle(
-        "SubtitleStyle", parent=styles["Normal"], fontSize=10,
-        textColor=colors.HexColor("#4B5563"), spaceAfter=20, alignment=1,
+        "SubtitleStyle", parent=styles["Normal"], fontSize=9.5,
+        textColor=colors.HexColor("#4B5563"), spaceAfter=16, alignment=1,
     )
     heading_style = ParagraphStyle(
-        "HeadingStyle", parent=styles["Heading2"], fontSize=13,
-        textColor=colors.HexColor("#1E3A8A"), spaceBefore=12, spaceAfter=8,
+        "HeadingStyle", parent=styles["Heading2"], fontSize=12,
+        textColor=colors.HexColor("#1E3A8A"), spaceBefore=10, spaceAfter=6,
     )
     body_style = ParagraphStyle(
-        "BodyStyle", parent=styles["Normal"], fontSize=9,
-        textColor=colors.HexColor("#1F2937"), spaceAfter=5,
+        "BodyStyle", parent=styles["Normal"], fontSize=8.5,
+        textColor=colors.HexColor("#1F2937"), spaceAfter=4,
     )
     caveat_style = ParagraphStyle(
         "CaveatStyle", parent=styles["Normal"], fontSize=7.5,
-        textColor=colors.HexColor("#B45309"), spaceAfter=10, alignment=0,
+        textColor=colors.HexColor("#92400E"), spaceAfter=10,
     )
 
-    elements.append(Paragraph("Rapport Global de Diagnostic Électromécanique", title_style))
-    elements.append(Paragraph("Synthèse multicritère de l'ensemble du parc machine", subtitle_style))
+    elements.append(Paragraph("Rapport Global de Diagnostic Électromécanique ASM400 (v2)", title_style))
+    elements.append(Paragraph("Analyse spectrale standardisée (Welch / Bandes % DC) & Corrélation Défectivité", subtitle_style))
     elements.append(Paragraph(
-        "⚠ Signal source : tension moteur DC (pas un capteur de vibration calibré). "
-        "Les indicateurs 'Distorsion Spectrale' et 'Ratio Pic/Bruit' sont des indicateurs "
-        "indicatifs maison, PAS les définitions normées (THD IEC 61000, SNR classique). "
-        "La 'Somme des amplitudes' n'est pas un indicateur de santé mécanique global.",
+        "Note méthodologique : signal issu de la tension moteur DC. Les énergies spectrales sont normalisées "
+        "en % de la tension DC et intégrées jusqu'à 25 Hz (bande commune 50 Hz / 100 Hz). Les systèmes sans "
+        "défectivité renseignée sont exclus des calculs de corrélation (aucune imputation à zéro).",
         caveat_style,
     ))
 
-    elements.append(Paragraph("1. Vue d'ensemble du parc", heading_style))
+    elements.append(Paragraph("1. Synthèse du lot actif", heading_style))
     n_machines = len(df_res)
-    elements.append(Paragraph(f"Nombre total de systèmes / machines analysés : <b>{n_machines}</b>", body_style))
-    elements.append(Paragraph(f"Indicateur maître de classement : <b>{metrique_maitresse}</b>", body_style))
+    elements.append(Paragraph(f"Nombre de systèmes actifs : <b>{n_machines}</b>", body_style))
+    elements.append(Paragraph(f"Indicateur maître sélectionné : <b>{metrique_maitresse}</b>", body_style))
 
     if metrique_maitresse in df_res.columns and n_machines > 0:
         val_moy = df_res[metrique_maitresse].mean()
         val_max = df_res[metrique_maitresse].max()
         machine_max = df_res.loc[df_res[metrique_maitresse].idxmax(), "Système / Machine"]
-        elements.append(Paragraph(f"• Moyenne du parc pour {metrique_maitresse} : <b>{val_moy:.4f}</b>", body_style))
-        elements.append(Paragraph(f"• Valeur maximale : <b>{val_max:.4f}</b> (Machine : <b>{machine_max}</b>)", body_style))
+        elements.append(Paragraph(f"• Moyenne du lot : <b>{val_moy:.4f}</b>", body_style))
+        elements.append(Paragraph(f"• Maximum : <b>{val_max:.4f}</b> (<b>{machine_max}</b>)", body_style))
 
-    elements.append(Spacer(1, 10))
-    elements.append(Paragraph("2. Tableau Récapitulatif Global", heading_style))
+    elements.append(Spacer(1, 8))
+    elements.append(Paragraph("2. Tableau Récapitulatif", heading_style))
 
     cols_a_afficher = [
-        "Système / Machine", "Offset DC (V)", "RMS Total (V)", "Crest Factor",
-        "Kurtosis", "Somme des amplitudes (indicatif)",
+        "Système / Machine", "Durée (s)", "RMS AC (% DC)",
+        "RMS Bande <1 Hz (% DC)", "RMS Bande 1-10 Hz (% DC)", "RMS Bande 10-25 Hz (% DC)",
+        "Niveau de défectivité",
     ]
     cols_pdf = [c for c in cols_a_afficher if c in df_res.columns]
 
     data_table = [cols_pdf]
     for _, row in df_res.iterrows():
-        data_table.append([str(row[c]) for c in cols_pdf])
+        ligne_txt = []
+        for c in cols_pdf:
+            val = row[c]
+            if pd.isna(val):
+                ligne_txt.append("N/R")
+            elif isinstance(val, float):
+                ligne_txt.append(f"{val:.3f}")
+            else:
+                ligne_txt.append(str(val))
+        data_table.append(ligne_txt)
 
     t = Table(data_table, repeatRows=1)
     t.setStyle(TableStyle([
@@ -584,71 +684,58 @@ def generer_pdf_rapport_complet(
         ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
         ("ALIGN", (0, 0), (-1, -1), "CENTER"),
         ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, 0), 8),
-        ("BOTTOMPADDING", (0, 0), (-1, 0), 5),
+        ("FONTSIZE", (0, 0), (-1, 0), 7.5),
         ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#F3F4F6")),
         ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#D1D5DB")),
-        ("FONTSIZE", (0, 1), (-1, -1), 7.5),
-        ("TOPPADDING", (0, 1), (-1, -1), 3),
-        ("BOTTOMPADDING", (0, 1), (-1, -1), 3),
+        ("FONTSIZE", (0, 1), (-1, -1), 7),
     ]))
     elements.append(t)
 
+    cle_cibles = "cibles_pct_dc" if unite_amplitude == "% DC" else "cibles_v"
     for r in resultats_bruts:
         elements.append(PageBreak())
         nom_machine = r.get("nom", "Inconnu")
-        elements.append(Paragraph(f"Fiche Détaillée Machine : {nom_machine}", title_style))
-        elements.append(Paragraph("Paramètres électriques et spectraux extraits", subtitle_style))
+        elements.append(Paragraph(f"Fiche Machine : {nom_machine}", title_style))
+        elements.append(Paragraph(
+            f"Acquisition : fs = {r.get('fs', 0):.1f} Hz | Durée = {r.get('duree_s', 0):.1f} s | "
+            f"Δf = {r.get('resolution_hz', 0):.4f} Hz",
+            subtitle_style,
+        ))
 
-        elements.append(Paragraph("Indicateurs Électriques & Statistiques", heading_style))
         fiche_metriques = [
             ["Indicateur", "Valeur"],
             ["Offset DC (V)", f"{r.get('Offset DC (V)', 0):.4f}"],
-            ["RMS Total (V)", f"{r.get('RMS Total (V)', 0):.4f}"],
-            ["RMS AC (V)", f"{r.get('RMS AC (V)', 0):.4f}"],
-            ["Peak (V)", f"{r.get('Peak (V)', 0):.4f}"],
-            ["Peak-to-Peak (V)", f"{r.get('Peak-to-Peak (V)', 0):.4f}"],
-            ["Facteur de Crête (Crest Factor)", f"{r.get('Crest Factor', 0):.3f}"],
+            ["RMS AC (% DC)", f"{r.get('RMS AC (% DC)', 0):.4f} %"],
+            ["Peak-to-Peak (% DC)", f"{r.get('Peak-to-Peak (% DC)', 0):.4f} %"],
+            ["RMS Bande <1 Hz (% DC)", f"{r.get('RMS Bande <1 Hz (% DC)', 0):.4f} %"],
+            ["RMS Bande 1-10 Hz (% DC)", f"{r.get('RMS Bande 1-10 Hz (% DC)', 0):.4f} %"],
+            ["RMS Bande 10-25 Hz (% DC)", f"{r.get('RMS Bande 10-25 Hz (% DC)', 0):.4f} %"],
+            ["THD Harmonique 3.68 Hz (%)", f"{r.get('THD Harmonique 3.68 Hz (%)', 0):.2f} %"],
+            ["Part Bruit Hors-Pic (%)", f"{r.get('Part Bruit Hors-Pic (%)', 0):.2f} %"],
+            ["Facteur de Crête", f"{r.get('Crest Factor', 0):.3f}"],
             ["Kurtosis", f"{r.get('Kurtosis', 0):.3f}"],
-            ["Skewness", f"{r.get('Skewness', 0):.3f}"],
-            ["Distorsion Spectrale (%) - indicatif", f"{r.get('Distorsion Spectrale (%) - indicatif', 0):.2f}%"],
-            ["Ratio Pic/Bruit (dB) - indicatif", f"{r.get('Ratio Pic/Bruit (dB) - indicatif', 0):.2f} dB"],
-            ["Somme des amplitudes (indicatif)", f"{r.get('Somme des amplitudes (indicatif)', 0):.4f}"],
         ]
         t_met = Table(fiche_metriques, repeatRows=1)
         t_met.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#4B5563")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
-            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 8),
-            ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#F9FAFB")),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E5E7EB")),
-            ("FONTSIZE", (0, 1), (-1, -1), 8),
-            ("TOPPADDING", (0, 1), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 1), (-1, -1), 3),
         ]))
         elements.append(t_met)
-
         elements.append(Spacer(1, 10))
-        elements.append(Paragraph(f"Amplitudes Spectrales par Composante Cible ({unite_amplitude})", heading_style))
-        cle_cibles = "cibles_pct_dc" if unite_amplitude == "% DC" else "cibles_v"
-        cibles_data = [["Composante / Fréquence Cible", f"Amplitude ({unite_amplitude})"]]
+
+        cibles_data = [["Composante Cinématique", f"Amplitude ({unite_amplitude})"]]
         for comp, val in r.get(cle_cibles, {}).items():
             cibles_data.append([comp, f"{val:.5f}"])
-
         t_cib = Table(cibles_data, repeatRows=1)
         t_cib.setStyle(TableStyle([
             ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1E3A8A")),
             ("TEXTCOLOR", (0, 0), (-1, 0), colors.whitesmoke),
-            ("ALIGN", (0, 0), (-1, -1), "LEFT"),
             ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-            ("FONTSIZE", (0, 0), (-1, 0), 8),
-            ("BACKGROUND", (0, 1), (-1, -1), colors.HexColor("#F9FAFB")),
+            ("FONTSIZE", (0, 0), (-1, -1), 8),
             ("GRID", (0, 0), (-1, -1), 0.5, colors.HexColor("#E5E7EB")),
-            ("FONTSIZE", (0, 1), (-1, -1), 8),
-            ("TOPPADDING", (0, 1), (-1, -1), 3),
-            ("BOTTOMPADDING", (0, 1), (-1, -1), 3),
         ]))
         elements.append(t_cib)
 
@@ -660,204 +747,719 @@ def generer_pdf_rapport_complet(
 def generer_html_rapport_complet(
     df_res: pd.DataFrame, resultats_bruts: list[dict], metrique_maitresse: str, unite_amplitude: str
 ) -> str:
-    """Génère un rapport HTML complet multi-machines imprimable en PDF."""
+    """Génère un rapport HTML imprimable en PDF."""
     cle_cibles = "cibles_pct_dc" if unite_amplitude == "% DC" else "cibles_v"
-
-    html = f"""
-    <!DOCTYPE html>
-    <html>
-    <head>
-        <meta charset="utf-8">
-        <title>Rapport Global de Diagnostic</title>
-        <style>
-            body {{ font-family: Arial, sans-serif; margin: 30px; color: #1F2937; }}
-            h1 {{ color: #1E3A8A; text-align: center; }}
-            h2 {{ color: #1E3A8A; border-bottom: 2px solid #1E3A8A; padding-bottom: 5px; margin-top: 30px; }}
-            table {{ width: 100%; border-collapse: collapse; margin-top: 10px; margin-bottom: 20px; font-size: 11px; }}
-            th, td {{ border: 1px solid #D1D5DB; padding: 6px; text-align: center; }}
-            th {{ background-color: #1E3A8A; color: white; }}
-            tr:nth-child(even) {{ background-color: #F3F4F6; }}
-            .summary {{ background: #EFF6FF; padding: 15px; border-radius: 5px; margin-bottom: 20px; }}
-            .caveat {{ background: #FFFBEB; border-left: 4px solid #B45309; padding: 10px; font-size: 12px; margin-bottom: 15px; }}
-            .page-break {{ page-break-before: always; }}
-        </style>
-    </head>
-    <body>
-        <h1>Rapport Global de Diagnostic Électromécanique</h1>
-        <div class="caveat">
-            ⚠ Signal source : tension moteur DC (pas un capteur de vibration calibré).
-            "Distorsion Spectrale" et "Ratio Pic/Bruit" sont des indicateurs indicatifs
-            maison, pas les définitions normées (THD IEC 61000, SNR classique).
-            La "Somme des amplitudes" n'est pas un indicateur de santé mécanique global.
-        </div>
-        <div class="summary">
-            <h2>Vue d'Ensemble du Parc</h2>
-            <p>Nombre total de systèmes analysés : <b>{len(df_res)}</b></p>
-            <p>Indicateur maître : <b>{metrique_maitresse}</b></p>
-        </div>
-        <h2>Tableau Récapitulatif Global</h2>
-        {df_res.to_html(index=False, classes='table')}
+    html = f"""<!DOCTYPE html>
+    <html><head><meta charset="utf-8"><title>Rapport Diagnostic ASM400 v2</title>
+    <style>
+        body {{ font-family: Arial, sans-serif; margin: 28px; color: #1F2937; }}
+        h1 {{ color: #1E3A8A; text-align: center; }}
+        h2 {{ color: #1E3A8A; border-bottom: 2px solid #1E3A8A; padding-bottom: 4px; margin-top: 24px; }}
+        table {{ width: 100%; border-collapse: collapse; margin: 10px 0 18px 0; font-size: 11px; }}
+        th, td {{ border: 1px solid #D1D5DB; padding: 6px; text-align: center; }}
+        th {{ background-color: #1E3A8A; color: white; }}
+        tr:nth-child(even) {{ background-color: #F3F4F6; }}
+        .caveat {{ background: #FFFBEB; border-left: 4px solid #B45309; padding: 10px; font-size: 12px; }}
+        .page-break {{ page-break-before: always; }}
+    </style></head><body>
+    <h1>Rapport Global de Diagnostic Électromécanique ASM400 (v2)</h1>
+    <div class="caveat">
+        Signal tension moteur DC — énergies spectrales estimées par méthode de Welch en % DC sur [0.02, 25 Hz].
+        Aucune imputation à zéro des niveaux de défectivité manquants.
+    </div>
+    <h2>Tableau Synthétique ({len(df_res)} systèmes — tri : {metrique_maitresse})</h2>
+    {df_res.to_html(index=False, na_rep="Non renseigné")}
     """
-
     for r in resultats_bruts:
-        nom_machine = r.get("nom", "Inconnu")
-        html += f"""
-        <div class="page-break"></div>
-        <h1>Fiche Détaillée Machine : {nom_machine}</h1>
-        <h2>Indicateurs Électriques & Statistiques</h2>
-        <table>
-            <tr><th>Indicateur</th><th>Valeur</th></tr>
-            <tr><td>Offset DC (V)</td><td>{r.get('Offset DC (V)', 0):.4f}</td></tr>
-            <tr><td>RMS Total (V)</td><td>{r.get('RMS Total (V)', 0):.4f}</td></tr>
-            <tr><td>RMS AC (V)</td><td>{r.get('RMS AC (V)', 0):.4f}</td></tr>
-            <tr><td>Peak (V)</td><td>{r.get('Peak (V)', 0):.4f}</td></tr>
-            <tr><td>Peak-to-Peak (V)</td><td>{r.get('Peak-to-Peak (V)', 0):.4f}</td></tr>
-            <tr><td>Facteur de Crête</td><td>{r.get('Crest Factor', 0):.3f}</td></tr>
-            <tr><td>Kurtosis</td><td>{r.get('Kurtosis', 0):.3f}</td></tr>
-            <tr><td>Skewness</td><td>{r.get('Skewness', 0):.3f}</td></tr>
-            <tr><td>Distorsion Spectrale (%) - indicatif</td><td>{r.get('Distorsion Spectrale (%) - indicatif', 0):.2f}%</td></tr>
-            <tr><td>Ratio Pic/Bruit (dB) - indicatif</td><td>{r.get('Ratio Pic/Bruit (dB) - indicatif', 0):.2f} dB</td></tr>
-            <tr><td>Somme des amplitudes (indicatif)</td><td>{r.get('Somme des amplitudes (indicatif)', 0):.4f}</td></tr>
-        </table>
-        <h2>Amplitudes Spectrales par Composante ({unite_amplitude})</h2>
-        <table>
-            <tr><th>Composante / Fréquence Cible</th><th>Amplitude ({unite_amplitude})</th></tr>
-        """
+        html += f"""<div class="page-break"></div>
+        <h1>Fiche Machine : {r.get('nom', 'Inconnu')}</h1>
+        <p>fs = {r.get('fs', 0):.1f} Hz | Durée = {r.get('duree_s', 0):.1f} s | Δf = {r.get('resolution_hz', 0):.4f} Hz</p>
+        <table><tr><th>Composante</th><th>Amplitude ({unite_amplitude})</th></tr>"""
         for comp, val in r.get(cle_cibles, {}).items():
             html += f"<tr><td>{comp}</td><td>{val:.5f}</td></tr>"
         html += "</table>"
-
     html += "</body></html>"
     return html
 
 
 # =============================================================================
-# INTERFACE STREAMLIT
+# INTERFACE STREAMLIT (v2)
 # =============================================================================
 
+# Cinématique réelle ASM400 corrigée (cf. Schéma Cinématique Boat Rotation)
 FREQS_CIBLES = {
-    "Rotation 1 tr/min (0.0167 Hz)": 0.016759,
-    "1er étage réducteur (3.68 Hz)": 3.68,
-    "Dernier étage réducteur (12.33 Hz)": 12.33,
-    "Moteur / Commutation (13.67 Hz)": 13.67,
+    "Rotation Boat 1 tr/min (0.0167 Hz)": 1.0 / 60.0,
+    "Poulie / Courroie 50/15 (0.0556 Hz)": (1.0 / 60.0) * (50.0 / 15.0),
+    "2nd étage réducteur 221 tr/min (3.68 Hz)": 3.68,
+    "1er étage réducteur 740 tr/min (12.33 Hz)": 12.33,
+    "Moteur / Commutation 820 tr/min (13.67 Hz)": 13.67,
 }
 
-# Fréquences ajoutées manuellement par l'utilisateur (ex: depuis un pic
-# détecté automatiquement) : persistées le temps de la session Streamlit
-# (perdues si l'onglet du navigateur est fermé — pas de sauvegarde disque).
-if "freqs_perso" not in st.session_state:
-    st.session_state["freqs_perso"] = {}
 
-st.set_page_config(page_title="Diagnostic Électromécanique DC & FFT", layout="wide")
-st.title("⚡ Analyseur Avancé : Signal Électrique DC & Diagnostic Spectral")
-st.write(
-    "Suivi multi-indicateurs (Kurtosis, Facteur de Crête, indicateurs spectraux) "
-    "à partir d'une tension moteur DC. Amplitudes normalisées par la composante "
-    "continue pour rester comparables entre machines."
-)
+def main() -> None:
+    if "freqs_perso" not in st.session_state:
+        st.session_state["freqs_perso"] = {}
 
-st.sidebar.header("⚙️ Paramètres")
+    st.set_page_config(page_title="Diagnostic ASM400 DC & Welch v2", layout="wide")
+    st.title("⚡ Diagnostic Électromécanique ASM400 — Analyse Spectrale Welch & Défectivité (v2)")
+    st.write(
+        "Analyse standardisée de la tension moteur Boat Rotation : estimation PSD de Welch "
+        "(insensible aux écarts de durée d'enregistrement), énergies par bandes fréquentielles "
+        "en `% DC` sur `[0.02 – 25 Hz]` et corrélation sans biais d'imputation."
+    )
 
-mode_label = st.sidebar.radio(
-    "Méthode FFT :",
-    ["Ancien Mode (Sans fenêtre, point fixe)", "Nouveau Mode (Hanning, pic local ±3%)"],
-)
-mode_calcul = ModeFFT.from_label_ui(mode_label)
+    st.sidebar.header("⚙️ Paramètres Spectraux")
 
-unite_label = st.sidebar.radio(
-    "Unité de la colonne temps :",
-    ["Millisecondes (ms)", "Secondes (s)"],
-)
-unite_temps = (
-    UniteTemps.MILLISECONDES if unite_label.startswith("Millisecondes") else UniteTemps.SECONDES
-)
+    mode_label = st.sidebar.radio(
+        "Estimateur spectral :",
+        [
+            "Welch — Fenêtre fixe Hanning 50% overlap (Recommandé)",
+            "FFT Hanning — Fenêtre pleine durée",
+            "FFT Brute — Sans fenêtre (Ancien mode)",
+        ],
+        index=0,
+    )
+    mode_calcul = ModeSpectral.from_label_ui(mode_label)
 
-st.sidebar.markdown("---")
-st.sidebar.header("📐 Normalisation")
-st.sidebar.caption(
-    "Le signal est une tension moteur DC : l'amplitude brute en Volts dépend "
-    "du gain de la chaîne d'acquisition. La normalisation par la composante "
-    "continue (DC) donne un taux de modulation indépendant de ce gain — "
-    "recommandé pour comparer plusieurs machines entre elles."
-)
-normaliser_dc = st.sidebar.checkbox("Normaliser par la composante DC (% de modulation)", value=True)
-unite_amplitude = "% DC" if normaliser_dc else "V"
+    duree_welch_s = st.sidebar.slider(
+        "Durée de fenêtre Welch (s) :",
+        min_value=10.0,
+        max_value=120.0,
+        value=40.0,
+        step=5.0,
+        disabled=(mode_calcul != ModeSpectral.WELCH),
+        help="Fixe la même résolution Δf = 1/T_fenêtre pour toutes les machines, même si un "
+        "enregistrement dure 1200 s et un autre 130 s. Les raies très lentes (< 2/T_fenêtre, "
+        "comme 0.0167 Hz) sont extraites sur la durée complète.",
+    )
 
-st.sidebar.markdown("---")
-st.sidebar.header("🧩 Fréquences Personnalisées")
-st.sidebar.caption(
-    "Ajoute d'autres fréquences que les 4 de base (ex: un pic repéré dans "
-    "l'onglet 'Détection Auto de Pics'). Une fois ajoutées, elles sont "
-    "suivies pour TOUTES les machines, comme les 4 fréquences d'origine."
-)
-with st.sidebar.form("form_ajout_freq_perso", clear_on_submit=True):
-    nom_freq_perso = st.text_input("Nom du composant")
-    valeur_freq_perso = st.number_input("Fréquence (Hz)", min_value=0.0, value=0.0, step=0.01, format="%.5f")
-    ajout_valide = st.form_submit_button("➕ Ajouter")
-    if ajout_valide:
-        if not nom_freq_perso.strip():
-            st.sidebar.warning("Renseigne un nom pour ce composant.")
-        elif valeur_freq_perso <= 0:
-            st.sidebar.warning("La fréquence doit être supérieure à 0 Hz.")
-        elif nom_freq_perso in FREQS_CIBLES or nom_freq_perso in st.session_state["freqs_perso"]:
-            st.sidebar.warning("Ce nom existe déjà, choisis-en un autre.")
+    f_max_commune = st.sidebar.number_input(
+        "Fréquence de coupure commune énergie (Hz) :",
+        min_value=5.0,
+        max_value=50.0,
+        value=25.0,
+        step=1.0,
+        help="25 Hz correspond à la fréquence de Nyquist des acquisitions à dt = 20 ms (50 Hz). "
+        "Borner l'intégration à 25 Hz évite de pénaliser/favoriser les fichiers acquis à 100 Hz.",
+    )
+
+    unite_label = st.sidebar.radio(
+        "Unité de la colonne temps :",
+        ["Millisecondes (ms)", "Secondes (s)"],
+    )
+    unite_temps = (
+        UniteTemps.MILLISECONDES if unite_label.startswith("Millisecondes") else UniteTemps.SECONDES
+    )
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("📐 Normalisation")
+    normaliser_dc = st.sidebar.checkbox("Normaliser les amplitudes en % de la tension DC", value=True)
+    unite_amplitude = "% DC" if normaliser_dc else "V"
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("🧩 Fréquences Cinématiques & Perso")
+    with st.sidebar.form("form_ajout_freq_perso", clear_on_submit=True):
+        nom_freq_perso = st.text_input("Nom du composant")
+        valeur_freq_perso = st.number_input("Fréquence (Hz)", min_value=0.0, value=0.0, step=0.01, format="%.5f")
+        if st.form_submit_button("➕ Ajouter"):
+            if not nom_freq_perso.strip():
+                st.sidebar.warning("Renseigne un nom pour ce composant.")
+            elif valeur_freq_perso <= 0:
+                st.sidebar.warning("La fréquence doit être > 0 Hz.")
+            elif nom_freq_perso in FREQS_CIBLES or nom_freq_perso in st.session_state["freqs_perso"]:
+                st.sidebar.warning("Ce nom existe déjà.")
+            else:
+                st.session_state["freqs_perso"][nom_freq_perso] = valeur_freq_perso
+                st.rerun()
+
+    if st.session_state["freqs_perso"]:
+        st.sidebar.caption("Fréquences personnalisées actives :")
+        for nom_perso, f_perso in list(st.session_state["freqs_perso"].items()):
+            c1, c2 = st.sidebar.columns([4, 1])
+            c1.write(f"• {nom_perso} ({f_perso:.4f} Hz)")
+            if c2.button("🗑️", key=f"suppr_{nom_perso}"):
+                del st.session_state["freqs_perso"][nom_perso]
+                st.rerun()
+
+    freqs_toutes = {**FREQS_CIBLES, **st.session_state["freqs_perso"]}
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("➕ Composants de la Somme")
+    composants_inclus_somme = [
+        nom_comp for nom_comp in freqs_toutes
+        if st.sidebar.checkbox(nom_comp, value=True, key=f"inclure_{nom_comp}")
+    ]
+
+    st.sidebar.markdown("---")
+    st.sidebar.header("📊 Repères Visuels & Filtres")
+    afficher_moyenne = st.sidebar.checkbox("Afficher la Moyenne du lot", value=True)
+    afficher_seuil = st.sidebar.checkbox("Afficher Moyenne + 1σ", value=True)
+    exclure_outliers_corr = st.sidebar.checkbox(
+        "Écarter automatiquement les outliers extrêmes de défectivité (> Q3 + 3×IQR) en corrélation",
+        value=True,
+        help="Évite qu'un point aberrant isolé (ex. A21B = 262.8 contre 2–18 sur le reste du parc) "
+        "n'écrase à lui seul toute la régression linéaire Pearson.",
+    )
+
+    uploaded_file = st.sidebar.file_uploader("1. Importer le fichier signaux Excel (.xlsx)", type=["xlsx", "xls"])
+    fichier_defectivite = st.sidebar.file_uploader(
+        "2. Importer le journal de défectivité (CSV, optionnel)", type=["csv"], key="import_defectivite"
+    )
+
+    if uploaded_file is None:
+        st.info("👈 Importe le fichier Excel des signaux moteurs (et optionnellement le CSV de défectivité) dans la barre latérale.")
+        return
+
+    resultats, erreurs = _analyser_fichier_cache(
+        uploaded_file.getvalue(),
+        mode_calcul.value,
+        unite_temps.value,
+        json.dumps(freqs_toutes, sort_keys=True),
+        float(duree_welch_s),
+        float(f_max_commune),
+    )
+
+    if erreurs:
+        with st.expander(f"⚠️ {len(erreurs)} onglet(s) ignoré(s)", expanded=False):
+            for err in erreurs:
+                st.warning(err)
+
+    if not resultats:
+        st.error("Aucun onglet exploitable trouvé dans le classeur Excel.")
+        return
+
+    alertes_globales = {r["nom"]: r["alertes_resolution"] for r in resultats if r["alertes_resolution"]}
+    if alertes_globales:
+        with st.expander("ℹ️ Avertissements durée d'acquisition / résolution basse fréquence", expanded=False):
+            st.caption(
+                "Pour caractériser proprement le tour de porte à 1 tr/min (période 60 s), "
+                "privilégier des enregistrements ≥ 300 à 600 s (5 à 10 tours complets)."
+            )
+            for nom, comps in alertes_globales.items():
+                st.write(f"- **{nom}** : {'; '.join(comps)}")
+
+    cle_cibles = "cibles_pct_dc" if normaliser_dc else "cibles_v"
+    lignes = []
+    for r in resultats:
+        amps = r.get(cle_cibles, {})
+        somme_sel = sum(val for comp, val in amps.items() if comp in composants_inclus_somme)
+        ligne = {
+            "Exclure": False,
+            "Système / Machine": r["nom"],
+            "Fréq. Échantillonnage (Hz)": r["Fréq. Échantillonnage (Hz)"],
+            "Durée (s)": r["Durée (s)"],
+            "Offset DC (V)": round(r["Offset DC (V)"], 4),
+            "RMS AC (% DC)": round(r["RMS AC (% DC)"], 4),
+            "Peak-to-Peak (% DC)": round(r["Peak-to-Peak (% DC)"], 4),
+            "RMS Bande <1 Hz (% DC)": round(r["RMS Bande <1 Hz (% DC)"], 4),
+            "RMS Bande 1-10 Hz (% DC)": round(r["RMS Bande 1-10 Hz (% DC)"], 4),
+            "RMS Bande 10-25 Hz (% DC)": round(r["RMS Bande 10-25 Hz (% DC)"], 4),
+            "RMS Total 0.02-25 Hz (% DC)": round(r["RMS Total 0.02-25 Hz (% DC)"], 4),
+            "THD Harmonique 3.68 Hz (%)": round(r["THD Harmonique 3.68 Hz (%)"], 2),
+            "Part Bruit Hors-Pic (%)": round(r["Part Bruit Hors-Pic (%)"], 2),
+            "Crest Factor": round(r["Crest Factor"], 3),
+            "Kurtosis": round(r["Kurtosis"], 3),
+            "Skewness": round(r["Skewness"], 3),
+            "Somme des cibles (indicatif)": round(somme_sel, 4),
+        }
+        for comp, val in amps.items():
+            ligne[comp] = round(val, 5)
+        lignes.append(ligne)
+
+    df_res = pd.DataFrame(lignes)
+
+    # Lecture du CSV de défectivité SANS imputation à 0 des absents !
+    df_defect_importe = pd.DataFrame(columns=["Système / Machine", "Niveau de défectivité"])
+    if fichier_defectivite is not None:
+        for kwargs_lecture in ({"sep": ",", "decimal": "."}, {"sep": ";", "decimal": ","}):
+            try:
+                fichier_defectivite.seek(0)
+                cand = pd.read_csv(fichier_defectivite, dtype=str, **kwargs_lecture)
+                cand.columns = [c.strip() for c in cand.columns]
+                if "Niveau de défectivité" in cand.columns and "Système / Machine" in cand.columns:
+                    cand["Système / Machine"] = cand["Système / Machine"].astype(str).str.strip()
+                    df_defect_importe = cand[["Système / Machine", "Niveau de défectivité"]]
+                    break
+            except Exception:
+                continue
+
+    df_res = df_res.merge(df_defect_importe, on="Système / Machine", how="left")
+    # Conversion numérique propre : les valeurs absentes restent NaN (et non 0.0 !)
+    df_res["Niveau de défectivité"] = pd.to_numeric(
+        df_res["Niveau de défectivité"].astype(str).str.strip().str.replace(",", ".", regex=False),
+        errors="coerce",
+    )
+
+    st.subheader("📋 Tableau Synthétique — Indicateurs Électromécaniques Standardisés")
+    st.caption(
+        "💡 **Correction v2** : les onglets sans défectivité connue (ex. essais avant/après intervention) "
+        "restent **vides (`None` / `NaN`)** et ne sont plus forcés à `0`. Tu peux saisir ou modifier une "
+        "valeur directement dans la colonne **Niveau de défectivité**."
+    )
+
+    colonnes_bloquees = [c for c in df_res.columns if c not in ("Niveau de défectivité", "Exclure")]
+    df_res = st.data_editor(
+        df_res,
+        use_container_width=True,
+        hide_index=True,
+        disabled=colonnes_bloquees,
+        column_config={
+            "Exclure": st.column_config.CheckboxColumn(
+                help="Exclut ce système des graphiques, corrélations et rapports."
+            ),
+            "Niveau de défectivité": st.column_config.NumberColumn(
+                format="%.4f",
+                help="Laisser vide si non mesuré (ne pas mettre 0 sauf si la défectivité réelle vaut 0).",
+            ),
+        },
+        key="editeur_tableau_v2",
+    )
+
+    df_actif = df_res[~df_res["Exclure"]].reset_index(drop=True)
+    if df_actif.empty:
+        st.warning("Toutes les machines sont exclues. Décoche au moins une ligne.")
+        return
+
+    resultats_actifs = [r for r in resultats if r["nom"] in set(df_actif["Système / Machine"])]
+
+    csv_defect_export = (
+        df_res[["Système / Machine", "Niveau de défectivité"]]
+        .dropna(subset=["Niveau de défectivité"])
+        .to_csv(index=False)
+        .encode("utf-8")
+    )
+    st.download_button(
+        "💾 Exporter le journal de défectivité renseigné (CSV)",
+        data=csv_defect_export,
+        file_name="journal_defectivite_propre.csv",
+        mime="text/csv",
+    )
+
+    metriques_disponibles = [
+        "RMS AC (% DC)",
+        "RMS Total 0.02-25 Hz (% DC)",
+        "RMS Bande <1 Hz (% DC)",
+        "RMS Bande 1-10 Hz (% DC)",
+        "RMS Bande 10-25 Hz (% DC)",
+        "THD Harmonique 3.68 Hz (%)",
+        "Part Bruit Hors-Pic (%)",
+        "Peak-to-Peak (% DC)",
+        "Kurtosis",
+        "Crest Factor",
+        "Somme des cibles (indicatif)",
+        "Offset DC (V)",
+    ]
+    metriques_existantes = [m for m in metriques_disponibles if m in df_actif.columns]
+    cols_cibles = [col for col in freqs_toutes.keys() if col in df_actif.columns]
+
+    df_melted = pd.melt(
+        df_actif,
+        id_vars=["Système / Machine"],
+        value_vars=cols_cibles,
+        var_name="Composante Cinématique",
+        value_name=f"Amplitude ({unite_amplitude})",
+    )
+
+    st.markdown("---")
+    st.subheader("📈 Visualisation & Diagnostic")
+
+    c_g, c_d = st.columns(2)
+    with c_g:
+        metrique_maitresse = st.selectbox("Indicateur principal :", options=metriques_existantes, index=0)
+    with c_d:
+        sens_tri = st.radio(
+            "Ordre de tri :", ["Du plus faible au plus fort", "Du plus fort au plus faible"], horizontal=True
+        )
+    asc = sens_tri.startswith("Du plus faible")
+    ordre_sys = df_actif.sort_values(by=metrique_maitresse, ascending=asc)["Système / Machine"].tolist()
+
+    tab1, tab2, tab3, tab4, tab5 = st.tabs([
+        f"📊 Classement ({metrique_maitresse})",
+        "📶 Bandes d'Énergie & Cibles",
+        "🔍 Focus par Composant",
+        "🔗 Corrélation Défectivité (Sans Biais)",
+        "🔎 Spectres & Recherche de Pics",
+    ])
+
+    with tab1:
+        fig_global = px.bar(
+            df_actif,
+            x="Système / Machine",
+            y=metrique_maitresse,
+            title=f"Classement du parc — {metrique_maitresse}",
+            text_auto=".3f",
+            category_orders={"Système / Machine": ordre_sys},
+            color=metrique_maitresse,
+            color_continuous_scale="Viridis",
+        )
+        val_moy = df_actif[metrique_maitresse].mean()
+        val_std = df_actif[metrique_maitresse].std()
+        if afficher_moyenne:
+            fig_global.add_hline(
+                y=val_moy, line_dash="dash", line_color="blue",
+                annotation_text=f"Moyenne: {val_moy:.3f}",
+            )
+        if afficher_seuil and not pd.isna(val_std):
+            fig_global.add_hline(
+                y=val_moy + val_std, line_dash="dot", line_color="orange",
+                annotation_text=f"Moy+1σ: {val_moy + val_std:.3f}",
+            )
+        st.plotly_chart(fig_global, use_container_width=True)
+
+    with tab2:
+        col_b1, col_b2 = st.columns(2)
+        with col_b1:
+            cols_bandes = [
+                "RMS Bande <1 Hz (% DC)",
+                "RMS Bande 1-10 Hz (% DC)",
+                "RMS Bande 10-25 Hz (% DC)",
+            ]
+            df_bandes = pd.melt(
+                df_actif,
+                id_vars=["Système / Machine"],
+                value_vars=cols_bandes,
+                var_name="Bande Fréquentielle",
+                value_name="Énergie RMS (% DC)",
+            )
+            ordre_bandes = (
+                df_actif.sort_values("RMS Total 0.02-25 Hz (% DC)", ascending=asc)["Système / Machine"].tolist()
+            )
+            fig_bandes = px.bar(
+                df_bandes,
+                x="Système / Machine",
+                y="Énergie RMS (% DC)",
+                color="Bande Fréquentielle",
+                barmode="group",
+                category_orders={"Système / Machine": ordre_bandes},
+                title="Répartition de l'énergie RMS par bande physique (0.02 – 25 Hz)",
+            )
+            st.plotly_chart(fig_bandes, use_container_width=True)
+
+        with col_b2:
+            if not df_melted.empty:
+                ordre_stack = (
+                    df_melted.groupby("Système / Machine")[f"Amplitude ({unite_amplitude})"]
+                    .sum()
+                    .sort_values(ascending=asc)
+                    .index.tolist()
+                )
+                fig_stack = px.bar(
+                    df_melted,
+                    x="Système / Machine",
+                    y=f"Amplitude ({unite_amplitude})",
+                    color="Composante Cinématique",
+                    barmode="stack",
+                    category_orders={"Système / Machine": ordre_stack},
+                    title="Amplitudes aux 5 fréquences cinématiques ASM400",
+                )
+                st.plotly_chart(fig_stack, use_container_width=True)
+
+    with tab3:
+        comp_sel = st.selectbox("Composante cinématique à inspecter :", options=cols_cibles)
+        if comp_sel:
+            df_f = df_melted[df_melted["Composante Cinématique"] == comp_sel].sort_values(
+                by=f"Amplitude ({unite_amplitude})", ascending=asc
+            )
+            fig_c = px.bar(
+                df_f,
+                x="Système / Machine",
+                y=f"Amplitude ({unite_amplitude})",
+                title=f"Amplitude spectrale — {comp_sel}",
+                text_auto=".4f",
+            )
+            st.plotly_chart(fig_c, use_container_width=True)
+
+    # Préparation du sous-ensemble valide pour les corrélations (tab4 et tab5)
+    df_corr_base = df_actif.dropna(subset=["Niveau de défectivité"]).copy()
+    outliers_ecartes: list[str] = []
+    if exclure_outliers_corr and len(df_corr_base) >= 5:
+        q1 = df_corr_base["Niveau de défectivité"].quantile(0.25)
+        q3 = df_corr_base["Niveau de défectivité"].quantile(0.75)
+        iqr = q3 - q1
+        if iqr > 0:
+            seuil_haut = q3 + 3.0 * iqr
+            masque_out = df_corr_base["Niveau de défectivité"] > seuil_haut
+            outliers_ecartes = df_corr_base.loc[masque_out, "Système / Machine"].tolist()
+            df_corr_base = df_corr_base[~masque_out].reset_index(drop=True)
+
+    sans_def = df_actif.loc[df_actif["Niveau de défectivité"].isna(), "Système / Machine"].tolist()
+
+    with tab4:
+        st.markdown("#### Corrélation avec la Défectivité Terrain (uniquement sur systèmes renseignés)")
+        if sans_def:
+            st.info(
+                f"ℹ️ **{len(sans_def)} onglet(s) sans défectivité ignoré(s)** (aucune imputation à 0) : "
+                f"{', '.join(sans_def)}."
+            )
+        if outliers_ecartes:
+            st.warning(
+                f"⚠️ **Outlier(s) extrême(s) (> Q3 + 3×IQR) écarté(s)** de la régression : "
+                f"{', '.join(outliers_ecartes)} (désactive l'option dans la barre latérale pour les inclure)."
+            )
+
+        if len(df_corr_base) < 4 or df_corr_base["Niveau de défectivité"].nunique() <= 1:
+            st.warning("Il faut au moins 4 systèmes avec des niveaux de défectivité renseignés et distincts.")
         else:
-            st.session_state["freqs_perso"][nom_freq_perso] = valeur_freq_perso
-            st.rerun()
+            cols_ind = [
+                c for c in df_corr_base.columns
+                if c not in ("Système / Machine", "Niveau de défectivité", "Exclure", "Fréq. Échantillonnage (Hz)", "Durée (s)")
+                and pd.api.types.is_numeric_dtype(df_corr_base[c])
+            ]
+            y_def = df_corr_base["Niveau de défectivité"].to_numpy(dtype=float)
+            lignes_stats = []
+            for col in cols_ind:
+                x_val = df_corr_base[col].to_numpy(dtype=float)
+                if np.std(x_val) < 1e-12:
+                    continue
+                rp, pp = pearsonr(x_val, y_def)
+                rs, ps = spearmanr(x_val, y_def)
+                lignes_stats.append({
+                    "Indicateur": col,
+                    "Pearson r": round(float(rp), 3),
+                    "p-value Pearson": round(float(pp), 4),
+                    "Spearman ρ": round(float(rs), 3),
+                    "p-value Spearman": round(float(ps), 4),
+                    "Significatif (p < 0.05)": "✅ Oui" if (pp < 0.05 and ps < 0.05) else ("⚠️ Partiel" if min(pp, ps) < 0.05 else "❌ Non"),
+                })
 
-if st.session_state["freqs_perso"]:
-    st.sidebar.caption("Fréquences personnalisées actives :")
-    for nom_perso, f_perso in list(st.session_state["freqs_perso"].items()):
-        col_nom, col_suppr = st.sidebar.columns([4, 1])
-        col_nom.write(f"• {nom_perso} ({f_perso:.5f} Hz)")
-        if col_suppr.button("🗑️", key=f"suppr_{nom_perso}"):
-            del st.session_state["freqs_perso"][nom_perso]
-            st.rerun()
+            df_stats_corr = pd.DataFrame(lignes_stats).sort_values(
+                by="Spearman ρ", key=lambda s: s.abs(), ascending=False
+            ).reset_index(drop=True)
 
-FREQS_TOUTES = {**FREQS_CIBLES, **st.session_state["freqs_perso"]}
+            df_corr_melt = df_stats_corr.melt(
+                id_vars="Indicateur",
+                value_vars=["Pearson r", "Spearman ρ"],
+                var_name="Méthode",
+                value_name="Coefficient",
+            )
+            fig_bar_corr = px.bar(
+                df_corr_melt,
+                x="Coefficient",
+                y="Indicateur",
+                color="Méthode",
+                barmode="group",
+                orientation="h",
+                range_x=[-1, 1],
+                title=f"Corrélations sur n = {len(df_corr_base)} machines réelles (tri par |Spearman|)",
+            )
+            fig_bar_corr.update_layout(
+                yaxis={"categoryorder": "array", "categoryarray": df_stats_corr["Indicateur"][::-1].tolist()}
+            )
+            st.plotly_chart(fig_bar_corr, use_container_width=True)
+            st.dataframe(df_stats_corr, use_container_width=True, hide_index=True)
 
-st.sidebar.markdown("---")
-st.sidebar.header("➕ Composants de la Somme")
-st.sidebar.caption(
-    "Choisis quelles fréquences entrent dans la 'Somme des amplitudes "
-    "(indicatif)'. Toutes restent suivies individuellement dans le tableau "
-    "et les graphiques quoi qu'il arrive — ceci ne change que le calcul de "
-    "la somme."
-)
-composants_inclus_somme = [
-    nom_composant for nom_composant in FREQS_TOUTES
-    if st.sidebar.checkbox(nom_composant, value=True, key=f"inclure_{nom_composant}")
-]
+            ind_focus = st.selectbox("Inspecter le nuage de points pour :", options=df_stats_corr["Indicateur"].tolist())
+            row_f = df_stats_corr[df_stats_corr["Indicateur"] == ind_focus].iloc[0]
 
-st.sidebar.markdown("---")
-st.sidebar.header("📊 Indicateurs Statistiques")
-afficher_moyenne = st.sidebar.checkbox("Afficher la Ligne de Moyenne du lot", value=True)
-afficher_seuil = st.sidebar.checkbox(
-    "Afficher les Machines Atypiques du Lot (Moyenne + 1σ)",
-    value=True,
-    help="Ce repère est calculé sur les machines du fichier importé, pas sur une "
-    "baseline saine de référence : il signale une dispersion relative au sein "
-    "du lot, pas un seuil de maintenance absolu.",
-)
+            cs1, cs2 = st.columns(2)
+            with cs1:
+                fig_sc1 = px.scatter(
+                    df_corr_base,
+                    x="Niveau de défectivité",
+                    y=ind_focus,
+                    text="Système / Machine",
+                    title=f"Valeurs brutes (Pearson r = {row_f['Pearson r']:.3f}, p = {row_f['p-value Pearson']:.3f})",
+                )
+                # Droite de régression linéaire via numpy.polyfit (sans dépendance statsmodels)
+                xv = df_corr_base["Niveau de défectivité"].to_numpy(dtype=float)
+                yv = df_corr_base[ind_focus].to_numpy(dtype=float)
+                pente, ordonnee = np.polyfit(xv, yv, 1)
+                x_line = np.linspace(xv.min(), xv.max(), 50)
+                fig_sc1.add_scatter(x=x_line, y=pente * x_line + ordonnee, mode="lines", name="Régression OLS")
+                fig_sc1.update_traces(textposition="top center", selector=dict(mode="markers+text"))
+                st.plotly_chart(fig_sc1, use_container_width=True)
 
-uploaded_file = st.sidebar.file_uploader("Importer le fichier Excel (.xlsx)", type=["xlsx", "xls"])
+            with cs2:
+                df_rg = pd.DataFrame({
+                    "Système / Machine": df_corr_base["Système / Machine"],
+                    "Rang Défectivité": rankdata(df_corr_base["Niveau de défectivité"]),
+                    f"Rang {ind_focus}": rankdata(df_corr_base[ind_focus]),
+                })
+                fig_sc2 = px.scatter(
+                    df_rg,
+                    x="Rang Défectivité",
+                    y=f"Rang {ind_focus}",
+                    text="Système / Machine",
+                    title=f"Rangs monotones (Spearman ρ = {row_f['Spearman ρ']:.3f}, p = {row_f['p-value Spearman']:.3f})",
+                )
+                xr = df_rg["Rang Défectivité"].to_numpy(dtype=float)
+                yr = df_rg[f"Rang {ind_focus}"].to_numpy(dtype=float)
+                pr, or_ = np.polyfit(xr, yr, 1)
+                xl_r = np.linspace(xr.min(), xr.max(), 50)
+                fig_sc2.add_scatter(x=xl_r, y=pr * xl_r + or_, mode="lines", name="Tendance rangs")
+                fig_sc2.update_traces(textposition="top center", selector=dict(mode="markers+text"))
+                st.plotly_chart(fig_sc2, use_container_width=True)
 
-st.sidebar.markdown("---")
-st.sidebar.header("🔗 Journal de Défectivité (optionnel)")
-st.sidebar.caption(
-    "Constats terrain (défauts observés hors de cette application), pour "
-    "tenter des corrélations avec les indicateurs calculés. Renseigne un "
-    "niveau par système dans le tableau principal, puis exporte le journal "
-    "pour le réimporter la prochaine fois."
-)
-fichier_defectivite = st.sidebar.file_uploader(
-    "Importer un journal existant (CSV)", type=["csv"], key="import_defectivite"
-)
+    with tab5:
+        st.markdown("#### Comparaison Multi-Spectres (Avant / Après intervention ou inter-machines)")
+        noms_sys = [r["nom"] for r in resultats_actifs]
+        selection_multi = st.multiselect(
+            "Superposer les spectres de plusieurs systèmes :",
+            options=noms_sys,
+            default=noms_sys[: min(3, len(noms_sys))],
+        )
+        echelle_log = st.checkbox("Échelle logarithmique en amplitude", value=True)
+
+        if selection_multi:
+            lignes_spec = []
+            cle_sp = "spectre_amplitude_pct_dc" if normaliser_dc else "spectre_amplitude_v"
+            for nom_s in selection_multi:
+                r_s = next(r for r in resultats_actifs if r["nom"] == nom_s)
+                mask_f = (r_s["spectre_freq"] >= 0.01) & (r_s["spectre_freq"] <= f_max_commune)
+                df_sp_tmp = pd.DataFrame({
+                    "Fréquence (Hz)": r_s["spectre_freq"][mask_f],
+                    f"Amplitude ({unite_amplitude})": np.maximum(1e-6, r_s[cle_sp][mask_f]),
+                    "Système": nom_s,
+                })
+                lignes_spec.append(df_sp_tmp)
+            df_sp_all = pd.concat(lignes_spec, ignore_index=True)
+            fig_multi = px.line(
+                df_sp_all,
+                x="Fréquence (Hz)",
+                y=f"Amplitude ({unite_amplitude})",
+                color="Système",
+                log_y=echelle_log,
+                title=f"Superposition spectrale sur [0.01 – {f_max_commune:.0f} Hz]",
+            )
+            for f_rep in freqs_toutes.values():
+                if f_rep <= f_max_commune:
+                    fig_multi.add_vline(x=f_rep, line_dash="dot", line_color="gray", opacity=0.45)
+            st.plotly_chart(fig_multi, use_container_width=True)
+
+        st.markdown("---")
+        st.markdown("#### Détection automatique des pics dominants (système individuel)")
+        sys_focus = st.selectbox("Système à inspecter :", options=noms_sys, key="sel_pic_v2")
+        r_foc = next(r for r in resultats_actifs if r["nom"] == sys_focus)
+        freq_sp = r_foc["spectre_freq"]
+        amp_sp = r_foc["spectre_amplitude_pct_dc"] if normaliser_dc else r_foc["spectre_amplitude_v"]
+
+        cp1, cp2 = st.columns(2)
+        with cp1:
+            seuil_pic = st.number_input(f"Seuil minimal ({unite_amplitude})", min_value=0.0, value=0.05, step=0.01)
+        with cp2:
+            sep_hz = st.number_input(
+                "Séparation minimale entre pics (Hz)",
+                min_value=0.01,
+                value=max(r_foc["resolution_hz"] * 3, 0.10),
+                step=0.05,
+            )
+
+        dist_pts = max(1, int(round(sep_hz / r_foc["resolution_hz"])))
+        idx_pics, _ = find_peaks(amp_sp, height=(seuil_pic if seuil_pic > 0 else None), distance=dist_pts)
+        if len(idx_pics) == 0:
+            st.info("Aucun pic au-dessus du seuil.")
+        else:
+            rows_p = []
+            for idx in idx_pics:
+                fv = float(freq_sp[idx])
+                av = float(amp_sp[idx])
+                nom_pr, ec = identifier_frequence_cible_proche(fv, freqs_toutes)
+                rows_p.append({
+                    "Fréquence (Hz)": round(fv, 4),
+                    f"Amplitude ({unite_amplitude})": round(av, 5),
+                    "Identification cinématique": f"≈ {nom_pr} ({ec*100:.1f}%)" if nom_pr else "Non répertoriée",
+                })
+            df_p = pd.DataFrame(rows_p).sort_values(by=f"Amplitude ({unite_amplitude})", ascending=False).head(25)
+            st.dataframe(df_p, use_container_width=True, hide_index=True)
+
+        st.markdown("---")
+        st.markdown("#### 🧭 Spectre de Corrélation Multi-Machines (sans biais d'imputation)")
+        if len(df_corr_base) < 5:
+            st.info("Au moins 5 machines avec défectivité renseignée sont nécessaires pour le spectre de corrélation.")
+        else:
+            res_map = {r["nom"]: r for r in resultats_actifs}
+            cle_sp = "spectre_amplitude_pct_dc" if normaliser_dc else "spectre_amplitude_v"
+            noms_corr = df_corr_base["Système / Machine"].tolist()
+            spectres_ord = [(res_map[n]["spectre_freq"], res_map[n][cle_sp]) for n in noms_corr]
+            def_ord = df_corr_base["Niveau de défectivité"].to_numpy(dtype=float)
+
+            f_nyq_min = min(float(f.max()) for f, _ in spectres_ord)
+            f_hi_corr = min(float(f_max_commune), f_nyq_min)
+            res_min = min(res_map[n]["resolution_hz"] for n in noms_corr)
+
+            freq_grid, p_arr, s_arr = calculer_spectre_correlation(
+                spectres_ord, def_ord, max(0.02, res_min), f_hi_corr, 1200
+            )
+            fig_cs = px.line(
+                x=freq_grid,
+                y=p_arr,
+                labels={"x": "Fréquence (Hz)", "y": "Coefficient de corrélation"},
+                title=f"Spectre de corrélation sur n = {len(df_corr_base)} machines réelles (0.02 – {f_hi_corr:.1f} Hz)",
+            )
+            fig_cs.data[0].name = "Pearson r"
+            fig_cs.data[0].showlegend = True
+            fig_cs.add_scatter(x=freq_grid, y=s_arr, mode="lines", name="Spearman ρ", line=dict(dash="dot"))
+            fig_cs.add_hline(y=0, line_color="gray", opacity=0.4)
+            st.plotly_chart(fig_cs, use_container_width=True)
+
+            # Candidats cohérents (Pearson & Spearman > 0.5 ou < -0.5 + pic physique présent sur >= 40% du parc)
+            pas_g = freq_grid[1] - freq_grid[0]
+            idx_cand, _ = find_peaks(np.abs(s_arr), height=0.55, distance=max(1, int(0.15 / pas_g)))
+            lignes_cand = []
+            for idx in idx_cand:
+                fv = float(freq_grid[idx])
+                pv, sv = float(p_arr[idx]), float(s_arr[idx])
+                pres = proportion_machines_avec_pic(spectres_ord, fv, max(res_min * 2, 0.05), 2.5)
+                if pres >= 30.0 and (pv * sv > 0):
+                    nom_pr, ec = identifier_frequence_cible_proche(fv, freqs_toutes)
+                    lignes_cand.append({
+                        "Fréquence (Hz)": round(fv, 4),
+                        "Spearman ρ": round(sv, 3),
+                        "Pearson r": round(pv, 3),
+                        "Machines avec vrai pic (%)": round(pres, 1),
+                        "Cinématique proche": f"≈ {nom_pr} ({ec*100:.1f}%)" if nom_pr else "Aucune",
+                    })
+            if lignes_cand:
+                st.dataframe(
+                    pd.DataFrame(lignes_cand).sort_values("Spearman ρ", key=lambda s: s.abs(), ascending=False),
+                    use_container_width=True,
+                    hide_index=True,
+                )
+            else:
+                st.info("Aucune raie physique présente sur ≥ 30 % du parc ne dépasse |Spearman| ≥ 0.55.")
+
+    st.markdown("---")
+    st.subheader("📥 Exportation")
+    ce1, ce2 = st.columns(2)
+    with ce1:
+        st.download_button(
+            "📥 Télécharger le tableau synthétique (CSV)",
+            data=df_actif.to_csv(index=False).encode("utf-8"),
+            file_name="synthese_diagnostic_asm400_v2.csv",
+            mime="text/csv",
+            use_container_width=True,
+        )
+    with ce2:
+        if HAS_REPORTLAB:
+            pdf_b = generer_pdf_rapport_complet(df_actif, resultats_actifs, metrique_maitresse, unite_amplitude)
+            st.download_button(
+                "📄 Télécharger le Rapport Complet (PDF)",
+                data=pdf_b,
+                file_name="rapport_diagnostic_asm400_v2.pdf",
+                mime="application/pdf",
+                use_container_width=True,
+            )
+        else:
+            html_s = generer_html_rapport_complet(df_actif, resultats_actifs, metrique_maitresse, unite_amplitude)
+            st.download_button(
+                "📄 Télécharger le Rapport Complet (HTML)",
+                data=html_s.encode("utf-8"),
+                file_name="rapport_diagnostic_asm400_v2.html",
+                mime="text/html",
+                use_container_width=True,
+            )
 
 
 @st.cache_data(show_spinner=False)
-def _analyser_fichier(file_bytes: bytes, mode_value: str, unite_value: str, freqs_json: str):
-    mode = ModeFFT(mode_value)
+def _analyser_fichier_cache(
+    file_bytes: bytes,
+    mode_value: str,
+    unite_value: str,
+    freqs_json: str,
+    duree_welch_s: float,
+    f_max_commune: float,
+) -> tuple[list[dict], list[str]]:
+    mode = ModeSpectral(mode_value)
     unite = UniteTemps(unite_value)
     freqs_cibles = json.loads(freqs_json)
 
@@ -869,8 +1471,14 @@ def _analyser_fichier(file_bytes: bytes, mode_value: str, unite_value: str, freq
         try:
             df = lire_onglet(xls, nom_onglet)
             res = analyser_systeme(
-                df=df, col_temps=df.columns[0], col_signal=df.columns[1],
-                mode=mode, freqs_cibles=freqs_cibles, unite_temps=unite,
+                df=df,
+                col_temps=df.columns[0],
+                col_signal=df.columns[1],
+                mode=mode,
+                freqs_cibles=freqs_cibles,
+                unite_temps=unite,
+                duree_fenetre_welch_s=duree_welch_s,
+                f_max_commune=f_max_commune,
             )
             resultats.append({"nom": nom_onglet, **res})
         except Exception as exc:
@@ -879,880 +1487,6 @@ def _analyser_fichier(file_bytes: bytes, mode_value: str, unite_value: str, freq
     return resultats, erreurs
 
 
-if uploaded_file is not None:
-    resultats, erreurs = _analyser_fichier(
-        uploaded_file.getvalue(), mode_calcul.value, unite_temps.value,
-        json.dumps(FREQS_TOUTES, sort_keys=True),
-    )
-
-    if erreurs:
-        with st.expander(f"⚠️ {len(erreurs)} onglet(s) ignoré(s)", expanded=False):
-            for err in erreurs:
-                st.warning(err)
-
-    if not resultats:
-        st.error("Aucun onglet exploitable trouvé.")
-        st.stop()
-
-    alertes_globales = {r["nom"]: r["alertes_resolution"] for r in resultats if r["alertes_resolution"]}
-    if alertes_globales:
-        with st.expander("⚠️ Résolution fréquentielle insuffisante sur certains organes", expanded=False):
-            for nom, composants in alertes_globales.items():
-                st.write(f"- **{nom}** : {', '.join(composants)}")
-
-    cle_cibles = "cibles_pct_dc" if normaliser_dc else "cibles_v"
-
-    lignes = []
-    for r in resultats:
-        amplitudes_cibles = r.get(cle_cibles, {})
-        somme_selective = sum(
-            val for comp, val in amplitudes_cibles.items() if comp in composants_inclus_somme
-        )
-
-        ligne = {
-            "Exclure": False,
-            "Système / Machine": r.get("nom", "Inconnu"),
-            "Offset DC (V)": round(r.get("Offset DC (V)", 0.0), 4),
-            "RMS Total (V)": round(r.get("RMS Total (V)", 0.0), 4),
-            "RMS AC (V)": round(r.get("RMS AC (V)", 0.0), 4),
-            "Peak (V)": round(r.get("Peak (V)", 0.0), 4),
-            "Peak-to-Peak (V)": round(r.get("Peak-to-Peak (V)", 0.0), 4),
-            "Crest Factor": round(r.get("Crest Factor", 1.0), 3),
-            "Kurtosis": round(r.get("Kurtosis", 3.0), 3),
-            "Skewness": round(r.get("Skewness", 0.0), 3),
-            "Distorsion Spectrale (%) - indicatif": round(r.get("Distorsion Spectrale (%) - indicatif", 0.0), 2),
-            "Ratio Pic/Bruit (dB) - indicatif": round(r.get("Ratio Pic/Bruit (dB) - indicatif", 0.0), 2),
-            "Somme des amplitudes (indicatif)": round(somme_selective, 4),
-        }
-        for comp, val in amplitudes_cibles.items():
-            ligne[comp] = round(val, 5)
-
-        lignes.append(ligne)
-
-    df_res = pd.DataFrame(lignes)
-
-    # -------------------------------------------------------------------
-    # DÉFECTIVITÉ : constats terrain saisis manuellement, pour tenter des
-    # corrélations avec les indicateurs calculés. Stockée en texte (pas en
-    # nombre) pendant la saisie pour accepter aussi bien "1.33" que "1,33"
-    # sans piège de conversion ni arrondi d'affichage.
-    # -------------------------------------------------------------------
-    if fichier_defectivite is not None:
-        df_defect_importe = None
-        derniere_erreur = None
-        for kwargs_lecture in ({"sep": ",", "decimal": "."}, {"sep": ";", "decimal": ","}):
-            try:
-                fichier_defectivite.seek(0)
-                candidat = pd.read_csv(fichier_defectivite, dtype=str, **kwargs_lecture)
-                if "Niveau de défectivité" in candidat.columns and "Système / Machine" in candidat.columns:
-                    df_defect_importe = candidat
-                    break
-            except Exception as exc:
-                derniere_erreur = exc
-        if df_defect_importe is None:
-            st.sidebar.warning(
-                "Journal de défectivité illisible : vérifie que les colonnes "
-                "s'appellent exactement 'Système / Machine' et 'Niveau de "
-                f"défectivité'. Erreur technique : {derniere_erreur}"
-            )
-            df_defect_importe = pd.DataFrame(columns=["Système / Machine", "Niveau de défectivité"])
-    else:
-        df_defect_importe = pd.DataFrame(columns=["Système / Machine", "Niveau de défectivité"])
-
-    df_res = df_res.merge(df_defect_importe, on="Système / Machine", how="left")
-    df_res["Niveau de défectivité"] = df_res["Niveau de défectivité"].fillna("0").astype(str)
-
-    st.subheader("📋 Tableau Synthétique - Indicateurs Électromécaniques")
-    if normaliser_dc:
-        st.caption(
-            "Amplitudes par composante exprimées en % de la composante DC (taux "
-            "de modulation), comparables entre machines même avec des chaînes "
-            "d'acquisition différentes."
-        )
-    else:
-        st.caption(
-            "⚠️ Amplitudes par composante en Volts bruts : dépendent du gain de "
-            "la chaîne d'acquisition, à ne comparer qu'entre mesures faites avec "
-            "exactement le même matériel."
-        )
-    st.caption(
-        "💡 La colonne **'Niveau de défectivité'** est éditable directement "
-        "ci-dessous (double-clic sur une cellule) : renseigne tes constats "
-        "terrain avec point OU virgule (ex: 1.3295615 ou 1,3295615), les "
-        "deux fonctionnent. Le reste du tableau est calculé automatiquement "
-        "et non modifiable."
-    )
-    colonnes_non_editables = [c for c in df_res.columns if c not in ("Niveau de défectivité", "Exclure")]
-    df_res = st.data_editor(
-        df_res,
-        use_container_width=True,
-        hide_index=True,
-        disabled=colonnes_non_editables,
-        column_config={
-            "Exclure": st.column_config.CheckboxColumn(
-                help="Coche pour exclure cette machine des graphiques, de la corrélation "
-                "et des exports. La ligne reste visible ici pour pouvoir la réactiver.",
-            ),
-            "Niveau de défectivité": st.column_config.TextColumn(
-                help="Constat terrain, pas calculé par l'application. Point ou virgule acceptés.",
-            ),
-        },
-        key="editeur_tableau_principal",
-    )
-
-    # Conversion texte -> numérique pour tous les usages en aval (graphiques,
-    # corrélation, export). Accepte point et virgule comme séparateur décimal.
-    df_res["Niveau de défectivité"] = pd.to_numeric(
-        df_res["Niveau de défectivité"].astype(str).str.strip().str.replace(",", ".", regex=False),
-        errors="coerce",
-    ).fillna(0.0)
-
-    # -------------------------------------------------------------------
-    # EXCLUSION : les machines cochées "Exclure" restent visibles dans le
-    # tableau (pour pouvoir les réactiver facilement) mais sont retirées de
-    # tous les graphiques, de la corrélation et des exports en aval. On
-    # continue de manipuler df_res tel quel pour le tableau et le journal de
-    # défectivité complet ; df_actif / resultats_actifs prennent le relais
-    # partout ailleurs.
-    # -------------------------------------------------------------------
-    df_actif = df_res[~df_res["Exclure"]].reset_index(drop=True)
-
-    if df_res["Exclure"].any():
-        noms_exclus = df_res.loc[df_res["Exclure"], "Système / Machine"].tolist()
-        st.caption(
-            f"🚫 {len(noms_exclus)} machine(s) exclue(s) de l'analyse (graphiques, "
-            f"corrélation, export) : {', '.join(noms_exclus)}. Décoche-les dans le "
-            "tableau pour les réintégrer."
-        )
-
-    if df_actif.empty:
-        st.warning("Toutes les machines sont exclues : décoche-en au moins une pour voir les graphiques.")
-        st.stop()
-
-    resultats_actifs = [r for r in resultats if r["nom"] in set(df_actif["Système / Machine"])]
-
-    csv_defect_bytes = df_res[["Système / Machine", "Niveau de défectivité"]].to_csv(index=False).encode("utf-8")
-    st.download_button(
-        "💾 Télécharger le journal de défectivité seul (CSV) — pour le réimporter la prochaine fois",
-        data=csv_defect_bytes,
-        file_name="journal_defectivite.csv",
-        mime="text/csv",
-    )
-
-    st.caption(
-        "'Distorsion Spectrale' et 'Ratio Pic/Bruit' sont des indicateurs "
-        "indicatifs maison (voir info-bulle du code), pas les définitions "
-        "normées THD/SNR. La somme des amplitudes sert uniquement à ordonner "
-        "visuellement les machines, ce n'est pas un indicateur de santé "
-        "mécanique global — chaque composant doit être évalué individuellement."
-    )
-    if composants_inclus_somme:
-        st.caption(
-            "📐 Composants actuellement inclus dans la Somme (réglable dans la "
-            f"barre latérale) : {', '.join(composants_inclus_somme)}."
-        )
-    else:
-        st.warning(
-            "Aucun composant sélectionné pour la Somme dans la barre latérale "
-            "— elle vaut donc 0 pour toutes les machines."
-        )
-
-    metriques_disponibles = [
-        "Kurtosis", "Crest Factor", "RMS AC (V)", "Peak-to-Peak (V)",
-        "Distorsion Spectrale (%) - indicatif", "Ratio Pic/Bruit (dB) - indicatif",
-        "Somme des amplitudes (indicatif)", "RMS Total (V)", "Offset DC (V)",
-    ]
-    metriques_existantes = [m for m in metriques_disponibles if m in df_actif.columns]
-    cols_cibles = [col for col in FREQS_TOUTES.keys() if col in df_actif.columns]
-
-    if cols_cibles:
-        df_melted = pd.melt(
-            df_actif, id_vars=["Système / Machine"], value_vars=cols_cibles,
-            var_name="Composante / Fréquence Cible", value_name=f"Amplitude ({unite_amplitude})",
-        )
-        df_melted = df_melted.merge(
-            df_actif[["Système / Machine"] + metriques_existantes], on="Système / Machine", how="left"
-        )
-    else:
-        df_melted = pd.DataFrame(
-            columns=["Système / Machine", "Composante / Fréquence Cible", f"Amplitude ({unite_amplitude})"]
-            + metriques_existantes
-        )
-
-    st.markdown("---")
-    st.subheader("📈 Visualisation & Diagnostic Dynamique")
-
-    col_gauche, col_droite = st.columns(2)
-    with col_gauche:
-        metrique_maitresse = st.selectbox(
-            "Indicateur principal à analyser / classer :",
-            options=metriques_existantes if metriques_existantes else ["Système / Machine"],
-            index=0,
-            help="Sélectionnez un indicateur pour identifier les machines atypiques du lot.",
-        )
-    with col_droite:
-        sens_tri = st.radio("Ordre de classement :", ["Du plus faible au plus fort", "Du plus fort au plus faible"], horizontal=True)
-
-    ascending_flag = sens_tri.startswith("Du plus faible")
-    ordre_systemes = (
-        df_actif.sort_values(by=metrique_maitresse, ascending=ascending_flag)["Système / Machine"].tolist()
-        if metrique_maitresse in df_actif.columns else []
-    )
-
-    tab1, tab2, tab3, tab4, tab5 = st.tabs([
-        f"📊 Classement Global ({metrique_maitresse})",
-        "📶 Spectre des Fréquences Cibles",
-        "🔍 Focus par Composant Mécanique",
-        "🔗 Corrélation avec Défectivité",
-        "🔎 Détection Auto de Pics",
-    ])
-
-    with tab1:
-        st.markdown(f"#### Classement du parc selon l'indicateur : **{metrique_maitresse}**")
-        fig_global = px.bar(
-            df_actif, x="Système / Machine", y=metrique_maitresse,
-            title=f"Classement des machines par {metrique_maitresse}",
-            text_auto=".2f", category_orders={"Système / Machine": ordre_systemes},
-            color=metrique_maitresse, color_continuous_scale="Viridis",
-        )
-
-        val_moy = df_actif[metrique_maitresse].mean()
-        val_std = df_actif[metrique_maitresse].std()
-
-        if afficher_moyenne:
-            fig_global.add_hline(
-                y=val_moy, line_dash="dash", line_color="blue",
-                annotation_text=f"Moyenne du lot: {val_moy:.2f}", annotation_position="bottom right",
-            )
-        if afficher_seuil and not pd.isna(val_std):
-            fig_global.add_hline(
-                y=val_moy + val_std, line_dash="dot", line_color="orange",
-                annotation_text=f"Atypique du lot (Moy+σ): {val_moy + val_std:.2f}",
-                annotation_position="top right",
-            )
-
-        st.plotly_chart(fig_global, use_container_width=True)
-
-    with tab2:
-        st.markdown("#### Amplitudes spectrales par machine (Empilées)")
-        st.caption("Empilement à but de lecture visuelle : la hauteur cumulée n'est pas un indicateur de sévérité globale.")
-        if not df_melted.empty:
-            # Tri propre à ce graphique : par somme des amplitudes EMPILÉES
-            # affichées ici, pas par l'indicateur principal sélectionné pour
-            # le classement global (tab1). Sans ça, l'ordre de "tri" affiché
-            # ici ne correspondrait pas à la hauteur réelle des barres.
-            ordre_systemes_stack = (
-                df_melted.groupby("Système / Machine")[f"Amplitude ({unite_amplitude})"]
-                .sum()
-                .sort_values(ascending=ascending_flag)
-                .index.tolist()
-            )
-            st.caption(
-                f"Tri appliqué selon la somme des amplitudes empilées "
-                f"ci-dessous ({sens_tri.lower()}) — indépendant de "
-                f"l'indicateur principal ('{metrique_maitresse}') sélectionné "
-                "pour le classement global."
-            )
-            fig_stacked = px.bar(
-                df_melted, x="Système / Machine", y=f"Amplitude ({unite_amplitude})",
-                color="Composante / Fréquence Cible", title="Contribution des Fréquences Cibles",
-                barmode="stack", category_orders={"Système / Machine": ordre_systemes_stack},
-            )
-            st.plotly_chart(fig_stacked, use_container_width=True)
-        else:
-            st.info("Aucune donnée spectrale disponible pour le graphique empilé.")
-
-    with tab3:
-        st.markdown("#### Analyse Ciblée par Composante Fréquentielle")
-        composant_selectionne = st.selectbox(
-            "Sélectionner la fréquence/composante à inspecter :", options=cols_cibles,
-        )
-
-        if not df_melted.empty and composant_selectionne:
-            df_filtre = df_melted[df_melted["Composante / Fréquence Cible"] == composant_selectionne]
-            df_filtre = df_filtre.sort_values(by=f"Amplitude ({unite_amplitude})", ascending=ascending_flag)
-
-            fig_single = px.bar(
-                df_filtre, x="Système / Machine", y=f"Amplitude ({unite_amplitude})",
-                title=f"Zoom sur : {composant_selectionne}", text_auto=".4f",
-            )
-
-            valeurs_stats = df_filtre[f"Amplitude ({unite_amplitude})"]
-            if len(valeurs_stats) > 0:
-                moy_comp, std_comp = valeurs_stats.mean(), valeurs_stats.std()
-                if afficher_moyenne:
-                    fig_single.add_hline(
-                        y=moy_comp, line_dash="dash", line_color="blue",
-                        annotation_text=f"Moyenne du lot: {moy_comp:.4f}", annotation_position="bottom right",
-                    )
-                if afficher_seuil and not pd.isna(std_comp):
-                    fig_single.add_hline(
-                        y=moy_comp + std_comp, line_dash="dot", line_color="orange",
-                        annotation_text=f"Atypique du lot (Moy+σ): {moy_comp + std_comp:.4f}",
-                        annotation_position="top right",
-                    )
-
-            st.plotly_chart(fig_single, use_container_width=True)
-        else:
-            st.info("Aucune donnée disponible pour l'analyse ciblée.")
-
-    with tab4:
-        st.markdown("#### Corrélation entre les indicateurs calculés et tes constats de défectivité")
-        st.caption(
-            "Objectif : repérer quel(s) indicateur(s) varient le plus avec le "
-            "niveau de défaut que tu mesures sur le terrain. Deux coefficients "
-            "affichés (-1 à +1, proche de 0 = pas de lien) : **Pearson** suppose "
-            "une relation linéaire et est sensible à l'échelle exacte des "
-            "valeurs ; **Spearman** ne regarde que l'ordre des valeurs (relation "
-            "monotone, pas forcément linéaire) et est plus robuste si tu n'es "
-            "pas sûr de la forme de la relation. À interpréter avec prudence "
-            "avec peu de machines (les deux deviennent instables en dessous "
-            "d'une dizaine de points)."
-        )
-
-        if df_actif["Niveau de défectivité"].nunique() <= 1:
-            st.info(
-                "Renseigne des niveaux de défectivité différents d'au moins deux "
-                "systèmes dans le journal ci-dessus pour activer l'analyse de "
-                "corrélation."
-            )
-        else:
-            colonnes_indicateurs = [
-                c for c in df_actif.columns
-                if c not in ("Système / Machine", "Niveau de défectivité", "Exclure")
-                and pd.api.types.is_numeric_dtype(df_actif[c])
-            ]
-
-            matrice_pearson = df_actif[colonnes_indicateurs + ["Niveau de défectivité"]].corr(
-                method="pearson", numeric_only=True
-            )
-            matrice_spearman = df_actif[colonnes_indicateurs + ["Niveau de défectivité"]].corr(
-                method="spearman", numeric_only=True
-            )
-
-            if "Niveau de défectivité" not in matrice_pearson.columns:
-                st.warning(
-                    "Impossible de calculer la corrélation : la colonne 'Niveau de "
-                    "défectivité' n'a pas pu être traitée comme numérique. "
-                    "Réessaie après avoir vérifié les valeurs saisies dans le "
-                    "journal ci-dessus (uniquement des nombres)."
-                )
-                correlations = pd.Series(dtype=float)
-            else:
-                pearson_s = matrice_pearson["Niveau de défectivité"].drop("Niveau de défectivité")
-                spearman_s = matrice_spearman["Niveau de défectivité"].drop("Niveau de défectivité")
-                correlations = pearson_s.dropna().sort_values(key=lambda s: s.abs(), ascending=False)
-
-            if correlations.empty:
-                if "Niveau de défectivité" in matrice_pearson.columns:
-                    st.info("Pas assez de variation dans les données pour calculer une corrélation exploitable.")
-            else:
-                df_corr = pd.DataFrame({
-                    "Indicateur": correlations.index,
-                    "Pearson (linéaire)": correlations.values,
-                    "Spearman (monotone)": spearman_s.reindex(correlations.index).values,
-                })
-                df_corr_melted = df_corr.melt(
-                    id_vars="Indicateur", value_vars=["Pearson (linéaire)", "Spearman (monotone)"],
-                    var_name="Méthode", value_name="Coefficient de corrélation",
-                )
-
-                fig_corr = px.bar(
-                    df_corr_melted, x="Coefficient de corrélation", y="Indicateur",
-                    color="Méthode", barmode="group",
-                    orientation="h", title="Indicateurs classés par force de corrélation (tri sur Pearson)",
-                    range_x=[-1, 1],
-                )
-                fig_corr.update_layout(yaxis={"categoryorder": "array", "categoryarray": correlations.index[::-1].tolist()})
-                st.plotly_chart(fig_corr, use_container_width=True)
-
-                st.markdown("##### Nuage de points — inspection détaillée d'un indicateur")
-                st.caption(
-                    "Deux vues du même indicateur : à gauche les valeurs brutes "
-                    "avec la droite de régression linéaire (ce que mesure "
-                    "Pearson) ; à droite les mêmes points transformés en rangs "
-                    "(ce que mesure Spearman — un Spearman élevé avec un Pearson "
-                    "faible signale une relation monotone mais non-linéaire, ou "
-                    "sensible à un point atypique sur la vue de gauche)."
-                )
-                indicateur_focus = st.selectbox(
-                    "Indicateur à inspecter :", options=df_corr["Indicateur"].tolist(),
-                )
-                pearson_focus = float(pearson_s.get(indicateur_focus, float("nan")))
-                spearman_focus = float(spearman_s.get(indicateur_focus, float("nan")))
-
-                col_scatter_brut, col_scatter_rangs = st.columns(2)
-
-                with col_scatter_brut:
-                    try:
-                        fig_scatter = px.scatter(
-                            df_actif, x="Niveau de défectivité", y=indicateur_focus,
-                            text="Système / Machine",
-                            title=f"Valeurs brutes (Pearson = {pearson_focus:.3f})",
-                            trendline="ols",
-                        )
-                    except Exception:
-                        # Repli si statsmodels n'est pas installé (trendline indisponible)
-                        fig_scatter = px.scatter(
-                            df_actif, x="Niveau de défectivité", y=indicateur_focus,
-                            text="Système / Machine",
-                            title=f"Valeurs brutes (Pearson = {pearson_focus:.3f})",
-                        )
-                    fig_scatter.update_traces(textposition="top center")
-                    st.plotly_chart(fig_scatter, use_container_width=True)
-
-                with col_scatter_rangs:
-                    df_rangs = pd.DataFrame({
-                        "Système / Machine": df_actif["Système / Machine"],
-                        "Rang - Niveau de défectivité": rankdata(df_actif["Niveau de défectivité"]),
-                        f"Rang - {indicateur_focus}": rankdata(df_actif[indicateur_focus]),
-                    })
-                    try:
-                        fig_scatter_rangs = px.scatter(
-                            df_rangs, x="Rang - Niveau de défectivité", y=f"Rang - {indicateur_focus}",
-                            text="Système / Machine",
-                            title=f"Rangs (Spearman = {spearman_focus:.3f})",
-                            trendline="ols",
-                        )
-                    except Exception:
-                        fig_scatter_rangs = px.scatter(
-                            df_rangs, x="Rang - Niveau de défectivité", y=f"Rang - {indicateur_focus}",
-                            text="Système / Machine",
-                            title=f"Rangs (Spearman = {spearman_focus:.3f})",
-                        )
-                    fig_scatter_rangs.update_traces(textposition="top center")
-                    st.plotly_chart(fig_scatter_rangs, use_container_width=True)
-
-                st.caption(
-                    "Les droites de tendance sont indicatives : avec peu de "
-                    "machines, ne pas sur-interpréter leur pente. Un point isolé "
-                    "très éloigné des autres peut à lui seul faire varier "
-                    "fortement Pearson (vue de gauche) sans changer Spearman "
-                    "(vue de droite, moins sensible aux valeurs extrêmes)."
-                )
-
-    with tab5:
-        st.markdown("#### Détection automatique de pics — un système à la fois")
-        st.caption(
-            "Complément aux 4 fréquences cibles suivies par ailleurs : repère "
-            "d'éventuels pics significatifs à d'autres fréquences, que tu "
-            "n'aurais pas anticipées. Analyse un système à la fois (le spectre "
-            "complet n'a de sens que pour une machine précise)."
-        )
-
-        noms_systemes = [r["nom"] for r in resultats_actifs]
-        systeme_focus = st.selectbox("Système à inspecter :", options=noms_systemes, key="select_pics_auto")
-        r_focus = next(r for r in resultats_actifs if r["nom"] == systeme_focus)
-
-        if "spectre_freq" not in r_focus:
-            st.warning(
-                "Les données de spectre ne sont pas disponibles pour ce système "
-                "(résultat probablement mis en cache avant une mise à jour de "
-                "l'application). Clique sur le bouton ci-dessous puis "
-                "réimporte ton fichier Excel."
-            )
-            if st.button("🔄 Vider le cache et recalculer"):
-                st.cache_data.clear()
-                st.rerun()
-        else:
-            freq_spectre = r_focus["spectre_freq"]
-            amp_spectre = r_focus["spectre_amplitude_pct_dc"] if normaliser_dc else r_focus["spectre_amplitude_v"]
-
-            col_seuil, col_dist = st.columns(2)
-            with col_seuil:
-                seuil_pic_abs = st.number_input(
-                    f"Seuil minimal des pics ({unite_amplitude})",
-                    min_value=0.0, value=0.0, step=0.01,
-                    help="Amplitude absolue minimale pour qu'un pic soit retenu, dans "
-                    "l'unité actuellement sélectionnée. Contrairement à un seuil en "
-                    "% du maximum du spectre, une valeur absolue reste cohérente "
-                    "d'une machine à l'autre.",
-                )
-            with col_dist:
-                separation_min_hz = st.number_input(
-                    "Séparation minimale entre deux pics (Hz)",
-                    min_value=0.0, value=max(r_focus["resolution_hz"] * 3, 0.01), step=0.01,
-                    help="Exprimée en Hz (pas en nombre d'échantillons), pour rester "
-                    "cohérente même si les machines ont des durées d'enregistrement "
-                    "différentes.",
-                )
-
-            distance_echantillons = max(1, int(round(separation_min_hz / r_focus["resolution_hz"])))
-            hauteur_min = seuil_pic_abs if seuil_pic_abs > 0 else None
-            indices_pics, _ = find_peaks(amp_spectre, height=hauteur_min, distance=distance_echantillons)
-
-            if len(indices_pics) == 0:
-                st.info("Aucun pic détecté avec ces réglages. Baisse le seuil minimal si besoin.")
-            else:
-                lignes_pics = []
-                for idx in indices_pics:
-                    f_val = float(freq_spectre[idx])
-                    a_val = float(amp_spectre[idx])
-                    nom_proche, ecart = identifier_frequence_cible_proche(f_val, FREQS_TOUTES)
-                    correspondance = (
-                        f"≈ {nom_proche} (écart {ecart * 100:.1f}%)" if nom_proche else "Aucune fréquence cible connue proche"
-                    )
-                    lignes_pics.append({
-                        "Fréquence (Hz)": round(f_val, 5),
-                        f"Amplitude ({unite_amplitude})": round(a_val, 5),
-                        "Correspondance": correspondance,
-                    })
-
-                df_pics = pd.DataFrame(lignes_pics).sort_values(
-                    by=f"Amplitude ({unite_amplitude})", ascending=False
-                ).reset_index(drop=True)
-
-                st.dataframe(df_pics, use_container_width=True, hide_index=True)
-                st.caption(
-                    f"Somme des pics détectés et affichés ci-dessus (indicatif, "
-                    f"distinct de la 'Somme des amplitudes' des fréquences "
-                    f"suivies) : **{df_pics[f'Amplitude ({unite_amplitude})'].sum():.4f} {unite_amplitude}**"
-                )
-
-                st.markdown("##### Ajouter un pic détecté au suivi permanent")
-                st.caption(
-                    "Le fait de l'ajouter ici le fera suivre pour TOUTES les "
-                    "machines (pas seulement celle-ci), et il apparaîtra dans "
-                    "la barre latérale sous 'Fréquences Personnalisées'."
-                )
-                col_choix, col_nom, col_bouton = st.columns([2, 2, 1])
-                with col_choix:
-                    freq_a_ajouter = st.selectbox(
-                        "Pic à ajouter :",
-                        options=df_pics["Fréquence (Hz)"].tolist(),
-                        key="select_pic_a_ajouter",
-                    )
-                with col_nom:
-                    nom_pic_a_ajouter = st.text_input(
-                        "Nom à lui donner :",
-                        value=f"Perso {freq_a_ajouter:.3f} Hz",
-                        key="nom_pic_a_ajouter",
-                    )
-                with col_bouton:
-                    st.write("")
-                    st.write("")
-                    if st.button("➕ Ajouter", key="bouton_ajout_pic_detecte"):
-                        if nom_pic_a_ajouter in FREQS_TOUTES:
-                            st.warning("Ce nom existe déjà, choisis-en un autre.")
-                        else:
-                            st.session_state["freqs_perso"][nom_pic_a_ajouter] = float(freq_a_ajouter)
-                            st.rerun()
-
-                fig_spectre = px.line(
-                    x=freq_spectre, y=amp_spectre,
-                    labels={"x": "Fréquence (Hz)", "y": f"Amplitude ({unite_amplitude})"},
-                    title=f"Spectre complet — {systeme_focus}",
-                )
-                fig_spectre.add_scatter(
-                    x=df_pics["Fréquence (Hz)"], y=df_pics[f"Amplitude ({unite_amplitude})"],
-                    mode="markers", marker=dict(color="red", size=9, symbol="x"),
-                    name="Pics détectés",
-                )
-                for _, ligne_cible in pd.DataFrame(
-                    {"nom": list(FREQS_TOUTES.keys()), "freq": list(FREQS_TOUTES.values())}
-                ).iterrows():
-                    fig_spectre.add_vline(
-                        x=ligne_cible["freq"], line_dash="dot", line_color="gray", opacity=0.5,
-                    )
-                st.plotly_chart(fig_spectre, use_container_width=True)
-                st.caption("Lignes verticales grises : les 4 fréquences cibles suivies par ailleurs, pour repère visuel.")
-
-        st.markdown("---")
-        st.markdown("#### 🧭 Fréquences corrélées à la défectivité (toutes les machines actives)")
-        st.caption(
-            "Contrairement à l'analyse ci-dessus (un système à la fois), ce bloc "
-            "compare TOUTES les machines actives entre elles : pour chaque "
-            "fréquence d'une grille fine, il corrèle l'amplitude spectrale à "
-            "cette fréquence (à travers les machines) avec le niveau de "
-            "défectivité que tu as saisi. Un pic de corrélation à une fréquence "
-            "donnée est une piste pour identifier une fréquence cinématique liée "
-            "à ton défaut — à confirmer mécaniquement, pas une conclusion en soi."
-        )
-
-        if df_actif["Niveau de défectivité"].nunique() <= 1:
-            st.info(
-                "Renseigne des niveaux de défectivité différents d'au moins deux "
-                "machines actives (colonne éditable du tableau principal) pour "
-                "activer cette recherche."
-            )
-        elif len(resultats_actifs) < 4:
-            st.info(
-                "Cette recherche a besoin d'un minimum de machines actives pour "
-                "être exploitable (idéalement une dizaine ou plus). Avec moins "
-                "de 4, les corrélations trouvées seraient trop instables pour "
-                "être interprétées, même à titre de piste."
-            )
-        else:
-            st.warning(
-                "⚠️ **Risque de comparaisons multiples** : cette recherche teste "
-                "de nombreuses fréquences candidates. Avec suffisamment de "
-                "fréquences testées, une corrélation élevée apparaît presque "
-                "toujours par pur hasard, même sans lien mécanique réel. Traite "
-                "les résultats ci-dessous comme des **pistes à vérifier** "
-                "(cohérence Pearson/Spearman, cohérence avec la cinématique "
-                "connue de ta machine, stabilité si tu ajoutes des machines au "
-                "lot) — pas comme des fréquences cinématiques confirmées."
-            )
-
-            noms_actifs = df_actif["Système / Machine"].tolist()
-            resultats_par_nom = {r["nom"]: r for r in resultats_actifs}
-            cle_spectre = "spectre_amplitude_pct_dc" if normaliser_dc else "spectre_amplitude_v"
-            spectres_ordonnes = [
-                (resultats_par_nom[nom]["spectre_freq"], resultats_par_nom[nom][cle_spectre])
-                for nom in noms_actifs
-            ]
-            defectivite_ordonnee = df_actif["Niveau de défectivité"].to_numpy(dtype=float)
-
-            freq_max_commune = min(float(freq_m.max()) for freq_m, _ in spectres_ordonnes)
-            resolution_min_active = min(r["resolution_hz"] for r in resultats_actifs)
-
-            col_min, col_max, col_grille = st.columns(3)
-            with col_min:
-                freq_min_recherche = st.number_input(
-                    "Fréquence min. de la recherche (Hz)",
-                    min_value=0.0, value=round(resolution_min_active * 2, 5), step=0.01, format="%.5f",
-                    help="Écarté de 0 Hz pour éviter les artefacts près de la "
-                    "composante continue (déjà retirée du signal).",
-                )
-            with col_max:
-                freq_max_recherche = st.number_input(
-                    "Fréquence max. de la recherche (Hz)",
-                    min_value=freq_min_recherche, max_value=freq_max_commune,
-                    value=freq_max_commune, step=0.1,
-                    help="Plafonnée à la fréquence de Nyquist commune la plus basse "
-                    "du lot actif, pour éviter d'extrapoler au-delà du spectre "
-                    "d'une machine.",
-                )
-            with col_grille:
-                n_points_grille = st.number_input(
-                    "Résolution de la grille (nb de points)",
-                    min_value=100, max_value=5000, value=1500, step=100,
-                    help="Plus de points = analyse plus fine mais plus lente, et "
-                    "risque de comparaisons multiples encore plus élevé.",
-                )
-
-            freq_grid, pearson_arr, spearman_arr = calculer_spectre_correlation(
-                spectres_ordonnes, defectivite_ordonnee,
-                freq_min_recherche, freq_max_recherche, int(n_points_grille),
-            )
-
-            col_seuil3, col_dist3, col_top = st.columns(3)
-            with col_seuil3:
-                seuil_corr_min = st.slider(
-                    "Corrélation Pearson minimale |r| à retenir",
-                    min_value=0.0, max_value=1.0, value=0.5, step=0.05,
-                )
-            with col_dist3:
-                separation_min_hz3 = st.number_input(
-                    "Séparation minimale entre 2 candidats (Hz)",
-                    min_value=0.0, value=max(resolution_min_active * 3, 0.01), step=0.01,
-                )
-            with col_top:
-                nb_max_candidats = st.number_input(
-                    "Nombre max. de candidats affichés", min_value=1, max_value=50, value=10, step=1,
-                )
-
-            st.caption(
-                "🔬 **Vérification de présence physique** : une fréquence peut "
-                "corréler avec la défectivité juste parce que le bruit de fond "
-                "y varie de façon cohérente, sans qu'un vrai pic spectral y "
-                "existe sur les machines. Les réglages ci-dessous vérifient, "
-                "pour chaque candidat, sur quelle proportion des machines "
-                "actives un pic net est réellement présent dans leur spectre "
-                "brut (pas juste une valeur interpolée plus haute que la "
-                "moyenne)."
-            )
-            col_tol, col_prom, col_presence = st.columns(3)
-            with col_tol:
-                tolerance_pic_hz = st.number_input(
-                    "Tolérance de recherche du pic (Hz)",
-                    min_value=0.0, value=max(resolution_min_active * 2, 0.02), step=0.01,
-                    help="Demi-largeur de la fenêtre, autour de chaque fréquence "
-                    "candidate, où l'on cherche un pic sur le spectre brut de "
-                    "chaque machine.",
-                )
-            with col_prom:
-                facteur_proeminence = st.slider(
-                    "Proéminence minimale requise (x bruit local)",
-                    min_value=1.5, max_value=10.0, value=3.0, step=0.5,
-                    help="Le pic doit dépasser d'au moins ce facteur la médiane "
-                    "d'amplitude locale pour être compté comme un vrai pic, pas "
-                    "juste du bruit.",
-                )
-            with col_presence:
-                seuil_presence_min = st.slider(
-                    "Filtrer : présence minimale requise (%)",
-                    min_value=0, max_value=100, value=40, step=5,
-                    help="N'affiche que les candidats visibles sur au moins ce "
-                    "pourcentage des machines actives — écarte les candidats "
-                    "portés par du bruit ou par une seule machine atypique.",
-                )
-
-            pas_grille = freq_grid[1] - freq_grid[0] if len(freq_grid) > 1 else 1.0
-            distance_grille = max(1, int(round(separation_min_hz3 / pas_grille)))
-            indices_candidats, _ = find_peaks(
-                np.abs(pearson_arr), height=seuil_corr_min, distance=distance_grille
-            )
-
-            fig_corr_spectre = px.line(
-                x=freq_grid, y=pearson_arr,
-                labels={"x": "Fréquence (Hz)", "y": "Corrélation Pearson"},
-                title="Spectre de corrélation (amplitude spectrale vs niveau de défectivité)",
-            )
-            fig_corr_spectre.data[0].name = "Pearson"
-            fig_corr_spectre.data[0].showlegend = True
-            fig_corr_spectre.add_scatter(
-                x=freq_grid, y=spearman_arr, mode="lines", name="Spearman",
-                line=dict(dash="dot"),
-            )
-            fig_corr_spectre.add_hline(y=0, line_color="gray", opacity=0.4)
-            fig_corr_spectre.add_hline(y=seuil_corr_min, line_dash="dash", line_color="red", opacity=0.5)
-            fig_corr_spectre.add_hline(y=-seuil_corr_min, line_dash="dash", line_color="red", opacity=0.5)
-            for _, ligne_cible in pd.DataFrame(
-                {"nom": list(FREQS_TOUTES.keys()), "freq": list(FREQS_TOUTES.values())}
-            ).iterrows():
-                if freq_min_recherche <= ligne_cible["freq"] <= freq_max_recherche:
-                    fig_corr_spectre.add_vline(
-                        x=ligne_cible["freq"], line_dash="dot", line_color="gray", opacity=0.3,
-                    )
-
-            if len(indices_candidats) > 0:
-                fig_corr_spectre.add_scatter(
-                    x=freq_grid[indices_candidats], y=pearson_arr[indices_candidats],
-                    mode="markers", marker=dict(color="red", size=9, symbol="x"),
-                    name="Candidats détectés",
-                )
-
-            st.plotly_chart(fig_corr_spectre, use_container_width=True)
-            st.caption(
-                "Lignes pointillées rouges : seuil de corrélation retenu (± "
-                f"{seuil_corr_min:.2f}). Lignes grises : les fréquences déjà "
-                "suivies, pour repère visuel."
-            )
-
-            if len(indices_candidats) == 0:
-                st.info(
-                    "Aucune fréquence ne dépasse le seuil de corrélation retenu. "
-                    "Baisse le seuil si besoin, ou élargis la plage analysée."
-                )
-            else:
-                lignes_candidats = []
-                for idx in indices_candidats:
-                    f_val = float(freq_grid[idx])
-                    p_val = float(pearson_arr[idx])
-                    s_val = float(spearman_arr[idx])
-                    nom_proche, ecart = identifier_frequence_cible_proche(f_val, FREQS_TOUTES)
-                    correspondance = (
-                        f"≈ {nom_proche} (écart {ecart * 100:.1f}%)" if nom_proche else "Aucune fréquence suivie proche"
-                    )
-                    accord_signe = "✅ cohérent" if (p_val * s_val) > 0 else "⚠️ signes divergents"
-                    pourcentage_presence = proportion_machines_avec_pic(
-                        spectres_ordonnes, f_val, tolerance_pic_hz, facteur_proeminence
-                    )
-                    lignes_candidats.append({
-                        "Fréquence (Hz)": round(f_val, 5),
-                        "Pearson": round(p_val, 3),
-                        "Spearman": round(s_val, 3),
-                        "Pearson vs Spearman": accord_signe,
-                        "Machines avec pic net (%)": round(pourcentage_presence, 1),
-                        "Correspondance": correspondance,
-                    })
-
-                df_candidats_complet = pd.DataFrame(lignes_candidats).sort_values(
-                    by="Pearson", key=lambda s: s.abs(), ascending=False
-                ).reset_index(drop=True)
-
-                df_candidats = df_candidats_complet[
-                    df_candidats_complet["Machines avec pic net (%)"] >= seuil_presence_min
-                ].head(int(nb_max_candidats)).reset_index(drop=True)
-
-                n_ecartes = len(df_candidats_complet) - len(df_candidats_complet[
-                    df_candidats_complet["Machines avec pic net (%)"] >= seuil_presence_min
-                ])
-                if n_ecartes > 0:
-                    st.caption(
-                        f"🚫 {n_ecartes} candidat(s) écarté(s) car le pic n'est pas "
-                        f"assez présent sur le parc (< {seuil_presence_min}% des "
-                        "machines actives). Baisse le seuil de présence minimale "
-                        "ci-dessus pour les revoir."
-                    )
-
-                if df_candidats.empty:
-                    st.info(
-                        "Aucun candidat ne passe le filtre de présence physique "
-                        "actuel. Baisse le seuil de présence minimale, ou la "
-                        "proéminence requise, pour être moins strict."
-                    )
-                else:
-                    st.dataframe(df_candidats, use_container_width=True, hide_index=True)
-                    st.caption(
-                        "💡 'Pearson vs Spearman' signale si les deux méthodes "
-                        "vont dans le même sens : un désaccord de signe est un "
-                        "signal d'instabilité (relation non-monotone, bruit, ou "
-                        "effet d'une seule machine atypique). 'Machines avec pic "
-                        "net (%)' indique sur quelle proportion du parc actif un "
-                        "vrai pic spectral est visible à cette fréquence, à "
-                        "distinguer d'une corrélation portée uniquement par du "
-                        "bruit de fond."
-                    )
-
-                    st.markdown("##### Ajouter un candidat au suivi permanent")
-                    col_choix2, col_nom2, col_bouton2 = st.columns([2, 2, 1])
-                    with col_choix2:
-                        freq_candidat_a_ajouter = st.selectbox(
-                            "Candidat à ajouter :",
-                            options=df_candidats["Fréquence (Hz)"].tolist(),
-                            key="select_candidat_a_ajouter",
-                        )
-                    with col_nom2:
-                        nom_candidat_a_ajouter = st.text_input(
-                            "Nom à lui donner :",
-                            value=f"Corr {freq_candidat_a_ajouter:.3f} Hz",
-                            key="nom_candidat_a_ajouter",
-                        )
-                    with col_bouton2:
-                        st.write("")
-                        st.write("")
-                        if st.button("➕ Ajouter", key="bouton_ajout_candidat_correlation"):
-                            if nom_candidat_a_ajouter in FREQS_TOUTES:
-                                st.warning("Ce nom existe déjà, choisis-en un autre.")
-                            else:
-                                st.session_state["freqs_perso"][nom_candidat_a_ajouter] = float(freq_candidat_a_ajouter)
-                                st.rerun()
-
-    st.markdown("---")
-    st.subheader("📥 Exportation des Résultats & Rapports Complets")
-
-    col_exp1, col_exp2 = st.columns(2)
-
-    with col_exp1:
-        csv_bytes = df_actif.to_csv(index=False).encode("utf-8")
-        st.download_button(
-            "📥 Télécharger le tableau synthétique (CSV)", data=csv_bytes,
-            file_name="synthese_indicateurs_electromecaniques.csv", mime="text/csv",
-            use_container_width=True,
-        )
-
-    with col_exp2:
-        if HAS_REPORTLAB:
-            try:
-                pdf_bytes = generer_pdf_rapport_complet(df_actif, resultats_actifs, metrique_maitresse, unite_amplitude)
-                st.download_button(
-                    "📄 Télécharger le Rapport Global Complet (PDF)", data=pdf_bytes,
-                    file_name="rapport_global_diagnostic_parc.pdf", mime="application/pdf",
-                    use_container_width=True,
-                )
-            except Exception as e:
-                st.warning(f"Erreur de génération PDF : {e}")
-        else:
-            html_content = generer_html_rapport_complet(df_actif, resultats_actifs, metrique_maitresse, unite_amplitude)
-            st.download_button(
-                "📄 Télécharger le Rapport Global Complet (HTML / Imprimable PDF)",
-                data=html_content.encode("utf-8"),
-                file_name="rapport_global_diagnostic_parc.html", mime="text/html",
-                use_container_width=True,
-                help="Ouvrez ce fichier dans votre navigateur puis Ctrl+P -> Enregistrer au format PDF.",
-            )
-
-else:
-    st.info("👈 Veuillez importer votre fichier Excel dans la barre latérale pour lancer l'analyse.")
+if __name__ == "__main__":
+    main()
+Affichage de New Text Document.txt en cours...
